@@ -41,6 +41,7 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen>
     with TickerProviderStateMixin {
   static const int _maxPins = 4;
+  static const double _pinHitRadius = 38.0;
 
   ui.FragmentProgram? _program;
   String? _shaderError;
@@ -61,6 +62,7 @@ class _HomeScreenState extends State<HomeScreen>
   Offset _pointer = Offset.zero;
   Offset? _lastTapDown;
   final List<Offset> _pins = [];
+  int? _draggedPinIndex;
 
   PlateShape _shape = PlateShape.square;
   bool _circularMask = false;
@@ -141,9 +143,32 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  void _onPointerActive(Offset localPosition) {
-    _pointer = localPosition;
-    if (_touchCtrl.value < 1.0) {
+  int? _findPinNear(Offset pos) {
+    int? closestIdx;
+    double closestDist = _pinHitRadius;
+    for (int i = 0; i < _pins.length; i++) {
+      final dist = (_pins[i] - pos).distance;
+      if (dist < closestDist) {
+        closestDist = dist;
+        closestIdx = i;
+      }
+    }
+    return closestIdx;
+  }
+
+  void _onPointerDown(Offset localPosition) {
+    final hitPin = _findPinNear(localPosition);
+    if (hitPin != null) {
+      // Grab existing pin to drag it smoothly
+      setState(() {
+        _draggedPinIndex = hitPin;
+        _pins[hitPin] = localPosition;
+      });
+      _touchCtrl.value = 0.0;
+    } else {
+      // Temporary live finger damper
+      _draggedPinIndex = null;
+      _pointer = localPosition;
       _touchCtrl.animateTo(
         1.0,
         duration: const Duration(milliseconds: 140),
@@ -152,7 +177,27 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  void _onPointerMove(Offset localPosition) {
+    if (_draggedPinIndex != null && _draggedPinIndex! < _pins.length) {
+      setState(() {
+        _pins[_draggedPinIndex!] = localPosition;
+      });
+    } else {
+      _pointer = localPosition;
+      if (_touchCtrl.value < 1.0) {
+        _touchCtrl.animateTo(
+          1.0,
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOut,
+        );
+      }
+    }
+  }
+
   void _onPointerRelease() {
+    if (_draggedPinIndex != null) {
+      setState(() => _draggedPinIndex = null);
+    }
     _touchCtrl.animateTo(
       0.0,
       duration: const Duration(milliseconds: 900),
@@ -162,9 +207,9 @@ class _HomeScreenState extends State<HomeScreen>
 
   void _togglePinAt(Offset pos) {
     setState(() {
-      // Remove existing pin if double-tapping within 36px of it
-      final existingIdx = _pins.indexWhere((p) => (p - pos).distance < 36);
-      if (existingIdx != -1) {
+      _draggedPinIndex = null;
+      final existingIdx = _findPinNear(pos);
+      if (existingIdx != null) {
         _pins.removeAt(existingIdx);
       } else {
         if (_pins.length >= _maxPins) {
@@ -176,7 +221,10 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _clearPins() {
-    setState(() => _pins.clear());
+    setState(() {
+      _draggedPinIndex = null;
+      _pins.clear();
+    });
   }
 
   void _setMode(double n, double m) {
@@ -273,19 +321,24 @@ class _HomeScreenState extends State<HomeScreen>
             const Center(child: CircularProgressIndicator())
           else
             Positioned.fill(
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onDoubleTapDown: (d) => _lastTapDown = d.localPosition,
-                onDoubleTap: () {
-                  if (_lastTapDown != null) _togglePinAt(_lastTapDown!);
-                },
-                child: Listener(
-                  behavior: HitTestBehavior.translucent,
-                  onPointerDown: (e) => _onPointerActive(e.localPosition),
-                  onPointerMove: (e) => _onPointerActive(e.localPosition),
-                  onPointerUp: (_) => _onPointerRelease(),
-                  onPointerCancel: (_) => _onPointerRelease(),
-                  child: _buildCanvas(),
+              child: MouseRegion(
+                cursor: _draggedPinIndex != null
+                    ? SystemMouseCursors.grabbing
+                    : SystemMouseCursors.precise,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onDoubleTapDown: (d) => _lastTapDown = d.localPosition,
+                  onDoubleTap: () {
+                    if (_lastTapDown != null) _togglePinAt(_lastTapDown!);
+                  },
+                  child: Listener(
+                    behavior: HitTestBehavior.translucent,
+                    onPointerDown: (e) => _onPointerDown(e.localPosition),
+                    onPointerMove: (e) => _onPointerMove(e.localPosition),
+                    onPointerUp: (_) => _onPointerRelease(),
+                    onPointerCancel: (_) => _onPointerRelease(),
+                    child: _buildCanvas(),
+                  ),
                 ),
               ),
             ),
@@ -327,6 +380,9 @@ class _HomeScreenState extends State<HomeScreen>
               shader.setFloat(12 + i * 2, pin.dx);
               shader.setFloat(13 + i * 2, pin.dy);
             }
+
+            // Index of actively dragged pin (float 20), or -1.0
+            shader.setFloat(20, (_draggedPinIndex ?? -1).toDouble());
 
             return CustomPaint(
               size: Size(constraints.maxWidth, constraints.maxHeight),
@@ -390,8 +446,8 @@ class _HomeScreenState extends State<HomeScreen>
                           .shimmer(duration: 1200.ms, color: Colors.cyanAccent),
                       Text(
                         isCircle
-                            ? 'mode J_${_m.toStringAsFixed(_stepSliders ? 0 : 1)}(k_${_n.toStringAsFixed(_stepSliders ? 0 : 1)}r)·cos(mθ)  ·  double-tap to pin'
-                            : 'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}  ·  double-tap to pin',
+                            ? 'mode J_${_m.toStringAsFixed(_stepSliders ? 0 : 1)}(k_${_n.toStringAsFixed(_stepSliders ? 0 : 1)}r)·cos(mθ)  ·  double-tap pin · drag to slide'
+                            : 'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}  ·  double-tap pin · drag to slide',
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: Colors.white.withValues(alpha: 0.5),
@@ -429,7 +485,7 @@ class _HomeScreenState extends State<HomeScreen>
               ],
             ),
           ),
-          // Allow pointer touches and double-taps in the middle area to pass through
+          // Allow pointer touches, drags, and double-taps in the middle area to pass through
           const Expanded(child: IgnorePointer(child: SizedBox.expand())),
           _buildPanel(),
         ],

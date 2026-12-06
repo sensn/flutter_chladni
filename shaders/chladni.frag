@@ -12,6 +12,7 @@ uniform vec2  uPointer;         // float 8, 9  live pointer position in pixel co
 uniform float uPointerStrength; // float 10  0.0 = inactive, 1.0 = active touch
 uniform float uPinCount;        // float 11  0..4 active pinned nodes
 uniform vec2  uPins[4];         // float 12..19  pinned nodal points in pixel coords
+uniform float uActivePin;       // float 20  index (0..3) of pin being dragged, or -1.0
 
 out vec4 fragColor;
 
@@ -64,20 +65,26 @@ void main() {
   // Crossfade between plate wave equations
   float w = mix(squareMode(uv, n, m), circularMode(uv, n, mC), uPlate);
 
-  // ---- Persistent Pinned Nodal Clamps (up to 4) ----
+  // ---- Persistent Draggable Pinned Nodal Clamps (up to 4) ----
   float pinRings = 0.0;
+  float activePinGlow = 0.0;
   for (int i = 0; i < 4; i++) {
     if (float(i) < uPinCount) {
       vec2 pinUv = (uPins[i] - 0.5 * uResolution) / minRes * 2.0;
       float d = length(uv - pinUv);
+      float isDragged = 1.0 - step(0.5, abs(float(i) - uActivePin));
+
       float clampEnv = exp(-d * d * 11.0);
       w *= (1.0 - clampEnv * 0.96);
 
-      // Pulsing anchor ring + center dot for each pin
-      float pulse = 0.09 + 0.012 * sin(uTime * 3.5 + float(i) * 1.5);
-      float ring = smoothstep(0.024, 0.0, abs(d - pulse));
-      float dotCore = smoothstep(0.025, 0.0, d);
-      pinRings += ring * 0.75 + dotCore * 0.9;
+      // Ring expands slightly & glows brighter while actively dragged
+      float baseRadius = mix(0.09, 0.135, isDragged);
+      float pulse = baseRadius + 0.012 * sin(uTime * 3.5 + float(i) * 1.5);
+      float ring = smoothstep(0.026, 0.0, abs(d - pulse));
+      float dotCore = smoothstep(mix(0.025, 0.035, isDragged), 0.0, d);
+
+      pinRings += (ring * 0.75 + dotCore * 0.9) * (1.0 - isDragged);
+      activePinGlow += (ring * 0.95 + dotCore * 1.1) * isDragged;
     }
   }
 
@@ -108,8 +115,9 @@ void main() {
   vec3 color = bg + tint * glow * 0.65 + vec3(0.9, 0.98, 1.0) * core * 0.6;
   color += vec3(1.0, 0.96, 0.88) * sand;
 
-  // Render pinned nodal clamps (magenta-white) & live pointer ring (cyan)
+  // Render idle pins (magenta-white), dragged pin (cyan-white), & live pointer ring
   color += mix(magenta, vec3(1.0), 0.35) * pinRings;
+  color += mix(cyan, vec3(1.0), 0.5) * activePinGlow;
   float contactRing = smoothstep(0.035, 0.0, abs(pDist - 0.14)) * uPointerStrength;
   color += vec3(0.4, 1.0, 0.95) * contactRing * 0.55;
 
