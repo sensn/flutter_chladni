@@ -1,13 +1,17 @@
 #version 460 core
 #include <flutter/runtime_effect.glsl>
 
-uniform vec2  uResolution; // float 0, 1
-uniform float uTime;       // float 2
-uniform float uN;          // float 3  square: x-mode | circular: radial index
-uniform float uM;          // float 4  square: y-mode | circular: angular index
-uniform float uMorph;      // float 5
-uniform float uPlate;      // float 6  0 = square physics, 1 = circular Bessel physics
-uniform float uMask;       // float 7  0 = fullscreen, 1 = circular disk mask
+uniform vec2  uResolution;      // float 0, 1
+uniform float uTime;            // float 2
+uniform float uN;               // float 3  square: x-mode | circular: radial index
+uniform float uM;               // float 4  square: y-mode | circular: angular index
+uniform float uMorph;           // float 5
+uniform float uPlate;           // float 6  0 = square physics, 1 = circular Bessel physics
+uniform float uMask;            // float 7  0 = fullscreen, 1 = circular disk mask
+uniform vec2  uPointer;         // float 8, 9  live pointer position in pixel coords
+uniform float uPointerStrength; // float 10  0.0 = inactive, 1.0 = active touch
+uniform float uPinCount;        // float 11  0..4 active pinned nodes
+uniform vec2  uPins[4];         // float 12..19  pinned nodal points in pixel coords
 
 out vec4 fragColor;
 
@@ -48,8 +52,8 @@ float circularMode(vec2 uv, float radial, float m) {
 
 void main() {
   vec2 fragCoord = FlutterFragCoord().xy;
-  vec2 uv = (fragCoord - 0.5 * uResolution)
-          / min(uResolution.x, uResolution.y) * 2.0;
+  float minRes = min(uResolution.x, uResolution.y);
+  vec2 uv = (fragCoord - 0.5 * uResolution) / minRes * 2.0;
 
   // Continuous non-integer breathing driven by uMorph & uTime
   float breathe = sin(uTime * 0.8) * 0.25 * uMorph;
@@ -59,6 +63,31 @@ void main() {
 
   // Crossfade between plate wave equations
   float w = mix(squareMode(uv, n, m), circularMode(uv, n, mC), uPlate);
+
+  // ---- Persistent Pinned Nodal Clamps (up to 4) ----
+  float pinRings = 0.0;
+  for (int i = 0; i < 4; i++) {
+    if (float(i) < uPinCount) {
+      vec2 pinUv = (uPins[i] - 0.5 * uResolution) / minRes * 2.0;
+      float d = length(uv - pinUv);
+      float clampEnv = exp(-d * d * 11.0);
+      w *= (1.0 - clampEnv * 0.96);
+
+      // Pulsing anchor ring + center dot for each pin
+      float pulse = 0.09 + 0.012 * sin(uTime * 3.5 + float(i) * 1.5);
+      float ring = smoothstep(0.024, 0.0, abs(d - pulse));
+      float dotCore = smoothstep(0.025, 0.0, d);
+      pinRings += ring * 0.75 + dotCore * 0.9;
+    }
+  }
+
+  // ---- Interactive Live Touch / Pointer Damping ----
+  vec2 pointerUv = (uPointer - 0.5 * uResolution) / minRes * 2.0;
+  float pDist = length(uv - pointerUv);
+  float dampEnvelope = exp(-pDist * pDist * 9.0) * uPointerStrength;
+  float ripple = sin(pDist * 28.0 - uTime * 10.0) * exp(-pDist * 5.0) * 0.12 * uPointerStrength;
+  w = w * (1.0 - dampEnvelope * 0.92) + ripple * (1.0 - dampEnvelope);
+
   float absW = abs(w);
 
   // Exponential neon glow along nodal set (|w| ~= 0)
@@ -78,6 +107,11 @@ void main() {
 
   vec3 color = bg + tint * glow * 0.65 + vec3(0.9, 0.98, 1.0) * core * 0.6;
   color += vec3(1.0, 0.96, 0.88) * sand;
+
+  // Render pinned nodal clamps (magenta-white) & live pointer ring (cyan)
+  color += mix(magenta, vec3(1.0), 0.35) * pinRings;
+  float contactRing = smoothstep(0.035, 0.0, abs(pDist - 0.14)) * uPointerStrength;
+  color += vec3(0.4, 1.0, 0.95) * contactRing * 0.55;
 
   // ---- Optional circular plate mask + neon rim (driven by uMask) ----
   float r = length(uv);

@@ -47,6 +47,7 @@ class _HomeScreenState extends State<HomeScreen>
   late final AnimationController _paramCtrl;
   late final AnimationController _plateCtrl; // drives uPlate crossfade
   late final AnimationController _maskCtrl;  // drives uMask fullscreen <-> disk
+  late final AnimationController _touchCtrl; // drives uPointerStrength decay
 
   double _fromN = 1, _fromM = 2, _toN = 1, _toM = 2;
   double _n = 1, _m = 2;
@@ -54,6 +55,8 @@ class _HomeScreenState extends State<HomeScreen>
 
   double _fromPlate = 0, _toPlate = 0, _plate = 0;
   double _fromMask = 0, _toMask = 0, _mask = 0;
+
+  Offset _pointer = Offset.zero;
 
   PlateShape _shape = PlateShape.square;
   bool _circularMask = false;
@@ -115,6 +118,12 @@ class _HomeScreenState extends State<HomeScreen>
         });
       });
 
+    _touchCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+      value: 0,
+    );
+
     _loadShader();
   }
 
@@ -126,6 +135,25 @@ class _HomeScreenState extends State<HomeScreen>
       debugPrint('SHADER LOAD ERROR: $e\n$st');
       if (mounted) setState(() => _shaderError = e.toString());
     }
+  }
+
+  void _onPointerActive(Offset localPosition) {
+    _pointer = localPosition;
+    if (_touchCtrl.value < 1.0) {
+      _touchCtrl.animateTo(
+        1.0,
+        duration: const Duration(milliseconds: 140),
+        curve: Curves.easeOut,
+      );
+    }
+  }
+
+  void _onPointerRelease() {
+    _touchCtrl.animateTo(
+      0.0,
+      duration: const Duration(milliseconds: 900),
+      curve: Curves.easeOutCubic,
+    );
   }
 
   void _setMode(double n, double m) {
@@ -156,7 +184,6 @@ class _HomeScreenState extends State<HomeScreen>
     _plateCtrl.value = 0;
     _plateCtrl.animateTo(1, duration: 800.ms, curve: Curves.easeInOutCubic);
 
-    // Sync default boundary mask with chosen plate geometry (still toggleable manually)
     _setMask(isCirc);
 
     final b = _bounds;
@@ -200,6 +227,7 @@ class _HomeScreenState extends State<HomeScreen>
     _paramCtrl.dispose();
     _plateCtrl.dispose();
     _maskCtrl.dispose();
+    _touchCtrl.dispose();
     super.dispose();
   }
 
@@ -221,7 +249,16 @@ class _HomeScreenState extends State<HomeScreen>
           else if (_program == null)
             const Center(child: CircularProgressIndicator())
           else
-            Positioned.fill(child: _buildCanvas()),
+            Positioned.fill(
+              child: Listener(
+                behavior: HitTestBehavior.opaque,
+                onPointerDown: (e) => _onPointerActive(e.localPosition),
+                onPointerMove: (e) => _onPointerActive(e.localPosition),
+                onPointerUp: (_) => _onPointerRelease(),
+                onPointerCancel: (_) => _onPointerRelease(),
+                child: _buildCanvas(),
+              ),
+            ),
           Positioned.fill(child: _buildOverlay()),
         ],
       ),
@@ -230,7 +267,13 @@ class _HomeScreenState extends State<HomeScreen>
 
   Widget _buildCanvas() {
     return AnimatedBuilder(
-      animation: Listenable.merge([_timeCtrl, _paramCtrl, _plateCtrl, _maskCtrl]),
+      animation: Listenable.merge([
+        _timeCtrl,
+        _paramCtrl,
+        _plateCtrl,
+        _maskCtrl,
+        _touchCtrl,
+      ]),
       builder: (context, _) {
         return LayoutBuilder(
           builder: (context, constraints) {
@@ -242,7 +285,10 @@ class _HomeScreenState extends State<HomeScreen>
               ..setFloat(4, _m)
               ..setFloat(5, _morph)
               ..setFloat(6, _plate)
-              ..setFloat(7, _mask);
+              ..setFloat(7, _mask)
+              ..setFloat(8, _pointer.dx)
+              ..setFloat(9, _pointer.dy)
+              ..setFloat(10, _touchCtrl.value);
 
             return CustomPaint(
               size: Size(constraints.maxWidth, constraints.maxHeight),
@@ -306,7 +352,7 @@ class _HomeScreenState extends State<HomeScreen>
                     Text(
                       isCircle
                           ? 'mode J_${_m.toStringAsFixed(_stepSliders ? 0 : 1)}(k_${_n.toStringAsFixed(_stepSliders ? 0 : 1)}r)·cos(mθ)  ·  Bessel'
-                          : 'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}  ·  resonance field',
+                          : 'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}  ·  touch plate to damp',
                       style: TextStyle(
                         color: Colors.white.withValues(alpha: 0.5),
                         fontSize: 12,
@@ -326,7 +372,8 @@ class _HomeScreenState extends State<HomeScreen>
               ],
             ),
           ),
-          const Spacer(),
+          // Allow pointer touches in the middle empty area to pass straight through to the Listener
+          const Expanded(child: IgnorePointer(child: SizedBox.expand())),
           _buildPanel(),
         ],
       ),
@@ -353,7 +400,6 @@ class _HomeScreenState extends State<HomeScreen>
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // ---- geometry, viewport mask, and slider step toggles ----
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -386,7 +432,6 @@ class _HomeScreenState extends State<HomeScreen>
                 ],
               ).animate().fadeIn(delay: 200.ms).slideY(begin: -0.3),
               const SizedBox(height: 14),
-              // ---- presets ----
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
