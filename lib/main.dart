@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -68,6 +69,11 @@ class _HomeScreenState extends State<HomeScreen>
   bool _circularMask = false;
   bool _stepSliders = false;
 
+  // Auto-harmonic sweep state
+  bool _autoSweep = false;
+  int _sweepIndex = 0;
+  Timer? _sweepDwellTimer;
+
   static const _squarePresets = <(String, double, double)>[
     ('1 : 2', 1, 2),
     ('2 : 3', 2, 3),
@@ -84,6 +90,35 @@ class _HomeScreenState extends State<HomeScreen>
     ('r3 m3', 3, 3),
     ('r3 m4', 4, 3),
     ('r4 m5', 5, 4),
+  ];
+
+  // Extended harmonic sequences for auto-sweep
+  static const _squareSweepSequence = <(double, double)>[
+    (1, 2),
+    (2, 3),
+    (1, 4),
+    (3, 4),
+    (3, 5),
+    (2, 7),
+    (1, 7),
+    (4, 7),
+    (5, 6),
+    (5, 8),
+    (7, 9),
+    (3, 8),
+  ];
+
+  static const _circleSweepSequence = <(double, double)>[
+    (1, 0),
+    (2, 1),
+    (2, 2),
+    (3, 1),
+    (3, 3),
+    (3, 4),
+    (4, 2),
+    (4, 5),
+    (5, 3),
+    (5, 6),
   ];
 
   ({double nMin, double nMax, double mMin, double mMax}) get _bounds =>
@@ -106,6 +141,11 @@ class _HomeScreenState extends State<HomeScreen>
           _n = ui.lerpDouble(_fromN, _toN, t) ?? _toN;
           _m = ui.lerpDouble(_fromM, _toM, t) ?? _toM;
         });
+      })
+      ..addStatusListener((status) {
+        if (status == AnimationStatus.completed && _autoSweep && mounted) {
+          _scheduleNextSweepStep();
+        }
       });
 
     _plateCtrl = AnimationController.unbounded(vsync: this)
@@ -143,6 +183,56 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
+  void _toggleAutoSweep() {
+    setState(() => _autoSweep = !_autoSweep);
+    _sweepDwellTimer?.cancel();
+    if (_autoSweep) {
+      _advanceSweep();
+    }
+  }
+
+  void _stopAutoSweep() {
+    if (!_autoSweep) return;
+    _sweepDwellTimer?.cancel();
+    setState(() => _autoSweep = false);
+  }
+
+  void _scheduleNextSweepStep() {
+    _sweepDwellTimer?.cancel();
+    _sweepDwellTimer = Timer(const Duration(milliseconds: 650), () {
+      if (_autoSweep && mounted) {
+        _advanceSweep();
+      }
+    });
+  }
+
+  void _advanceSweep() {
+    final seq = _shape == PlateShape.square
+        ? _squareSweepSequence
+        : _circleSweepSequence;
+    _sweepIndex = (_sweepIndex + 1) % seq.length;
+    final (nextN, nextM) = seq[_sweepIndex];
+    _animateMode(nextN, nextM, duration: const Duration(milliseconds: 2200));
+  }
+
+  void _animateMode(
+    double n,
+    double m, {
+    Duration duration = const Duration(milliseconds: 1200),
+  }) {
+    _fromN = _n;
+    _fromM = _m;
+    _toN = n;
+    _toM = m;
+    _paramCtrl.value = 0;
+    _paramCtrl.animateTo(1, duration: duration, curve: Curves.easeInOutCubic);
+  }
+
+  void _setMode(double n, double m) {
+    _stopAutoSweep();
+    _animateMode(n, m);
+  }
+
   int? _findPinNear(Offset pos) {
     int? closestIdx;
     double closestDist = _pinHitRadius;
@@ -159,14 +249,12 @@ class _HomeScreenState extends State<HomeScreen>
   void _onPointerDown(Offset localPosition) {
     final hitPin = _findPinNear(localPosition);
     if (hitPin != null) {
-      // Grab existing pin to drag it smoothly
       setState(() {
         _draggedPinIndex = hitPin;
         _pins[hitPin] = localPosition;
       });
       _touchCtrl.value = 0.0;
     } else {
-      // Temporary live finger damper
       _draggedPinIndex = null;
       _pointer = localPosition;
       _touchCtrl.animateTo(
@@ -213,7 +301,7 @@ class _HomeScreenState extends State<HomeScreen>
         _pins.removeAt(existingIdx);
       } else {
         if (_pins.length >= _maxPins) {
-          _pins.removeAt(0); // Replace oldest pin
+          _pins.removeAt(0);
         }
         _pins.add(pos);
       }
@@ -225,15 +313,6 @@ class _HomeScreenState extends State<HomeScreen>
       _draggedPinIndex = null;
       _pins.clear();
     });
-  }
-
-  void _setMode(double n, double m) {
-    _fromN = _n;
-    _fromM = _m;
-    _toN = n;
-    _toM = m;
-    _paramCtrl.value = 0;
-    _paramCtrl.animateTo(1, duration: 1200.ms, curve: Curves.easeInOutCubic);
   }
 
   void _setMask(bool circular) {
@@ -248,7 +327,10 @@ class _HomeScreenState extends State<HomeScreen>
   void _setPlate(PlateShape shape) {
     if (shape == _shape) return;
     final isCirc = shape == PlateShape.circular;
-    setState(() => _shape = shape);
+    setState(() {
+      _shape = shape;
+      _sweepIndex = 0;
+    });
 
     _fromPlate = _plate;
     _toPlate = isCirc ? 1.0 : 0.0;
@@ -257,16 +339,22 @@ class _HomeScreenState extends State<HomeScreen>
 
     _setMask(isCirc);
 
-    final b = _bounds;
-    final clampedN = _n.clamp(b.nMin, b.nMax).toDouble();
-    final clampedM = _m.clamp(b.mMin, b.mMax).toDouble();
-    _setMode(
-      _stepSliders ? clampedN.roundToDouble() : clampedN,
-      _stepSliders ? clampedM.roundToDouble() : clampedM,
-    );
+    if (_autoSweep) {
+      _sweepDwellTimer?.cancel();
+      _advanceSweep();
+    } else {
+      final b = _bounds;
+      final clampedN = _n.clamp(b.nMin, b.nMax).toDouble();
+      final clampedM = _m.clamp(b.mMin, b.mMax).toDouble();
+      _animateMode(
+        _stepSliders ? clampedN.roundToDouble() : clampedN,
+        _stepSliders ? clampedM.roundToDouble() : clampedM,
+      );
+    }
   }
 
   void _toggleStepSliders() {
+    _stopAutoSweep();
     setState(() {
       _stepSliders = !_stepSliders;
       if (_stepSliders) {
@@ -294,6 +382,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   @override
   void dispose() {
+    _sweepDwellTimer?.cancel();
     _timeCtrl.dispose();
     _paramCtrl.dispose();
     _plateCtrl.dispose();
@@ -374,14 +463,12 @@ class _HomeScreenState extends State<HomeScreen>
               ..setFloat(10, _touchCtrl.value)
               ..setFloat(11, _pins.length.toDouble());
 
-            // Populate uPins[0..3] (floats 12..19)
             for (int i = 0; i < _maxPins; i++) {
               final pin = i < _pins.length ? _pins[i] : Offset.zero;
               shader.setFloat(12 + i * 2, pin.dx);
               shader.setFloat(13 + i * 2, pin.dy);
             }
 
-            // Index of actively dragged pin (float 20), or -1.0
             shader.setFloat(20, (_draggedPinIndex ?? -1).toDouble());
 
             return CustomPaint(
@@ -396,6 +483,12 @@ class _HomeScreenState extends State<HomeScreen>
 
   Widget _buildOverlay() {
     final isCircle = _shape == PlateShape.circular;
+    final modeText = isCircle
+        ? 'mode J_${_m.toStringAsFixed(_stepSliders ? 0 : 1)}(k_${_n.toStringAsFixed(_stepSliders ? 0 : 1)}r)·cos(mθ)'
+        : 'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}';
+    final statusSuffix =
+        _autoSweep ? 'auto-harmonic sweep' : 'double-tap pin · drag to slide';
+
     return SafeArea(
       child: Column(
         children: [
@@ -445,12 +538,12 @@ class _HomeScreenState extends State<HomeScreen>
                           .then(delay: 300.ms)
                           .shimmer(duration: 1200.ms, color: Colors.cyanAccent),
                       Text(
-                        isCircle
-                            ? 'mode J_${_m.toStringAsFixed(_stepSliders ? 0 : 1)}(k_${_n.toStringAsFixed(_stepSliders ? 0 : 1)}r)·cos(mθ)  ·  double-tap pin · drag to slide'
-                            : 'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}  ·  double-tap pin · drag to slide',
+                        '$modeText  ·  $statusSuffix',
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.5),
+                          color: _autoSweep
+                              ? Colors.cyanAccent.withValues(alpha: 0.85)
+                              : Colors.white.withValues(alpha: 0.5),
                           fontSize: 12,
                           fontFeatures: const [FontFeature.tabularFigures()],
                         ),
@@ -485,7 +578,6 @@ class _HomeScreenState extends State<HomeScreen>
               ],
             ),
           ),
-          // Allow pointer touches, drags, and double-taps in the middle area to pass through
           const Expanded(child: IgnorePointer(child: SizedBox.expand())),
           _buildPanel(),
         ],
@@ -542,6 +634,12 @@ class _HomeScreenState extends State<HomeScreen>
                     _stepSliders,
                     _toggleStepSliders,
                   ),
+                  _toggleButton(
+                    'SWEEP',
+                    Icons.waves,
+                    _autoSweep,
+                    _toggleAutoSweep,
+                  ),
                 ],
               ).animate().fadeIn(delay: 200.ms).slideY(begin: -0.3),
               const SizedBox(height: 14),
@@ -564,9 +662,12 @@ class _HomeScreenState extends State<HomeScreen>
                 min: b.nMin,
                 max: b.nMax,
                 discrete: _stepSliders,
-                onChanged: (v) => setState(() {
-                  _n = _fromN = _toN = v;
-                }),
+                onChanged: (v) {
+                  _stopAutoSweep();
+                  setState(() {
+                    _n = _fromN = _toN = v;
+                  });
+                },
               ),
               _buildSlider(
                 label: isCircle ? 'ANG' : 'M',
@@ -574,9 +675,12 @@ class _HomeScreenState extends State<HomeScreen>
                 min: b.mMin,
                 max: b.mMax,
                 discrete: _stepSliders,
-                onChanged: (v) => setState(() {
-                  _m = _fromM = _toM = v;
-                }),
+                onChanged: (v) {
+                  _stopAutoSweep();
+                  setState(() {
+                    _m = _fromM = _toM = v;
+                  });
+                },
               ),
               _buildSlider(
                 label: 'MORPH',
