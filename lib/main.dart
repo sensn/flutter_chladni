@@ -32,6 +32,20 @@ class ChladniApp extends StatelessWidget {
 /// Plate physics equation selector.
 enum PlateShape { square, circular }
 
+class _ColorPalette {
+  final String name;
+  final Color primary;
+  final Color secondary;
+  final Color background;
+
+  const _ColorPalette({
+    required this.name,
+    required this.primary,
+    required this.secondary,
+    required this.background,
+  });
+}
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -44,6 +58,33 @@ class _HomeScreenState extends State<HomeScreen>
   static const int _maxPins = 4;
   static const double _pinHitRadius = 38.0;
 
+  static const _palettes = <_ColorPalette>[
+    _ColorPalette(
+      name: 'CYBER',
+      primary: Color(0xFF00E5FF),
+      secondary: Color(0xFFFF2DD2),
+      background: Color(0xFF05060F),
+    ),
+    _ColorPalette(
+      name: 'EMBER',
+      primary: Color(0xFFFFB300),
+      secondary: Color(0xFFFF2A55),
+      background: Color(0xFF100507),
+    ),
+    _ColorPalette(
+      name: 'ABYSS',
+      primary: Color(0xFF00FFC8),
+      secondary: Color(0xFF2962FF),
+      background: Color(0xFF030812),
+    ),
+    _ColorPalette(
+      name: 'AURORA',
+      primary: Color(0xFF69F0AE),
+      secondary: Color(0xFFB388FF),
+      background: Color(0xFF050B0E),
+    ),
+  ];
+
   ui.FragmentProgram? _program;
   String? _shaderError;
 
@@ -53,6 +94,7 @@ class _HomeScreenState extends State<HomeScreen>
   late final AnimationController _maskCtrl;    // drives uMask fullscreen <-> disk
   late final AnimationController _touchCtrl;   // drives uPointerStrength decay
   late final AnimationController _pinModeCtrl; // drives uPinMode clamp <-> driver
+  late final AnimationController _themeCtrl;   // drives smooth palette transitions
 
   double _fromN = 1, _fromM = 2, _toN = 1, _toM = 2;
   double _n = 1, _m = 2;
@@ -61,6 +103,17 @@ class _HomeScreenState extends State<HomeScreen>
   double _fromPlate = 0, _toPlate = 0, _plate = 0;
   double _fromMask = 0, _toMask = 0, _mask = 0;
   double _fromPinMode = 0, _toPinMode = 0, _pinMode = 0;
+
+  int _paletteIndex = 0;
+  Color _fromColorA = _palettes[0].primary;
+  Color _fromColorB = _palettes[0].secondary;
+  Color _fromBg = _palettes[0].background;
+  Color _toColorA = _palettes[0].primary;
+  Color _toColorB = _palettes[0].secondary;
+  Color _toBg = _palettes[0].background;
+  Color _curColorA = _palettes[0].primary;
+  Color _curColorB = _palettes[0].secondary;
+  Color _curBg = _palettes[0].background;
 
   Offset _pointer = Offset.zero;
   Offset? _lastTapDown;
@@ -71,6 +124,7 @@ class _HomeScreenState extends State<HomeScreen>
   bool _circularMask = false;
   bool _stepSliders = false;
   bool _driverPins = false;
+  bool _hudVisible = true;
 
   // Auto-harmonic sweep state
   bool _autoSweep = false;
@@ -175,6 +229,16 @@ class _HomeScreenState extends State<HomeScreen>
         });
       });
 
+    _themeCtrl = AnimationController.unbounded(vsync: this)
+      ..addListener(() {
+        final t = Curves.easeInOutCubic.transform(_themeCtrl.value.clamp(0, 1));
+        setState(() {
+          _curColorA = Color.lerp(_fromColorA, _toColorA, t) ?? _toColorA;
+          _curColorB = Color.lerp(_fromColorB, _toColorB, t) ?? _toColorB;
+          _curBg = Color.lerp(_fromBg, _toBg, t) ?? _toBg;
+        });
+      });
+
     _touchCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 900),
@@ -192,6 +256,22 @@ class _HomeScreenState extends State<HomeScreen>
       debugPrint('SHADER LOAD ERROR: $e\n$st');
       if (mounted) setState(() => _shaderError = e.toString());
     }
+  }
+
+  void _selectPalette(int index) {
+    if (index == _paletteIndex) return;
+    final next = _palettes[index];
+    setState(() => _paletteIndex = index);
+
+    _fromColorA = _curColorA;
+    _fromColorB = _curColorB;
+    _fromBg = _curBg;
+    _toColorA = next.primary;
+    _toColorB = next.secondary;
+    _toBg = next.background;
+
+    _themeCtrl.value = 0;
+    _themeCtrl.animateTo(1, duration: 600.ms, curve: Curves.easeInOutCubic);
   }
 
   void _togglePinMode() {
@@ -407,6 +487,7 @@ class _HomeScreenState extends State<HomeScreen>
     _plateCtrl.dispose();
     _maskCtrl.dispose();
     _pinModeCtrl.dispose();
+    _themeCtrl.dispose();
     _touchCtrl.dispose();
     super.dispose();
   }
@@ -414,6 +495,7 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      backgroundColor: _curBg,
       body: Stack(
         children: [
           if (_shaderError != null)
@@ -465,6 +547,7 @@ class _HomeScreenState extends State<HomeScreen>
         _plateCtrl,
         _maskCtrl,
         _pinModeCtrl,
+        _themeCtrl,
         _touchCtrl,
       ]),
       builder: (context, _) {
@@ -492,7 +575,19 @@ class _HomeScreenState extends State<HomeScreen>
 
             shader
               ..setFloat(20, (_draggedPinIndex ?? -1).toDouble())
-              ..setFloat(21, _pinMode);
+              ..setFloat(21, _pinMode)
+              // uColorA (float 22..24)
+              ..setFloat(22, _curColorA.r)
+              ..setFloat(23, _curColorA.g)
+              ..setFloat(24, _curColorA.b)
+              // uColorB (float 25..27)
+              ..setFloat(25, _curColorB.r)
+              ..setFloat(26, _curColorB.g)
+              ..setFloat(27, _curColorB.b)
+              // uBg (float 28..30)
+              ..setFloat(28, _curBg.r)
+              ..setFloat(29, _curBg.g)
+              ..setFloat(30, _curBg.b);
 
             return CustomPaint(
               size: Size(constraints.maxWidth, constraints.maxHeight),
@@ -519,90 +614,116 @@ class _HomeScreenState extends State<HomeScreen>
             padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
             child: Row(
               children: [
-                Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        gradient: const LinearGradient(
-                          colors: [Color(0xFF00E5FF), Color(0xFFFF2DD2)],
+                if (_hudVisible) ...[
+                  Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            colors: [_curColorA, _curColorB],
+                          ),
+                          borderRadius: BorderRadius.circular(14),
                         ),
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: Icon(
-                        isCircle ? Icons.circle_outlined : Icons.crop_square,
-                        color: Colors.black,
-                        size: 20,
-                      ),
-                    )
-                    .animate(onPlay: (c) => c.repeat(reverse: true))
-                    .scale(
-                      begin: const Offset(1, 1),
-                      end: const Offset(1.12, 1.12),
-                      duration: 900.ms,
-                      curve: Curves.easeInOut,
-                    )
-                    .animate()
-                    .fadeIn(duration: 400.ms),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                            'CHLADNI PLATE',
-                            style: Theme.of(context).textTheme.titleMedium!
-                                .copyWith(
-                                  letterSpacing: 4,
-                                  fontWeight: FontWeight.w800,
-                                ),
-                          )
-                          .animate()
-                          .fadeIn(duration: 500.ms)
-                          .slideX(begin: -0.2, curve: Curves.easeOut)
-                          .then(delay: 300.ms)
-                          .shimmer(duration: 1200.ms, color: Colors.cyanAccent),
-                      Text(
-                        '$modeText  ·  $statusSuffix',
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: _autoSweep
-                              ? Colors.cyanAccent.withValues(alpha: 0.85)
-                              : Colors.white.withValues(alpha: 0.5),
-                          fontSize: 12,
-                          fontFeatures: const [FontFeature.tabularFigures()],
+                        child: Icon(
+                          isCircle ? Icons.circle_outlined : Icons.crop_square,
+                          color: Colors.black,
+                          size: 20,
                         ),
-                      ).animate().fadeIn(delay: 300.ms),
-                    ],
+                      )
+                      .animate(onPlay: (c) => c.repeat(reverse: true))
+                      .scale(
+                        begin: const Offset(1, 1),
+                        end: const Offset(1.12, 1.12),
+                        duration: 900.ms,
+                        curve: Curves.easeInOut,
+                      ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                              'CHLADNI PLATE',
+                              style: Theme.of(context).textTheme.titleMedium!
+                                  .copyWith(
+                                    letterSpacing: 4,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                            )
+                            .animate()
+                            .fadeIn(duration: 400.ms)
+                            .shimmer(duration: 1200.ms, color: _curColorA),
+                        Text(
+                          '$modeText  ·  $statusSuffix',
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: _autoSweep
+                                ? _curColorA.withValues(alpha: 0.9)
+                                : Colors.white.withValues(alpha: 0.5),
+                            fontSize: 12,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (_pins.isNotEmpty) ...[
+                    TextButton.icon(
+                      onPressed: _clearPins,
+                      icon: const Icon(Icons.push_pin_outlined, size: 16),
+                      label: Text('CLEAR (${_pins.length})'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: _curColorB,
+                        backgroundColor: _curColorB.withValues(alpha: 0.14),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                      ),
+                    ).animate().fadeIn(duration: 200.ms).scale(),
+                    const SizedBox(width: 8),
+                  ],
+                  IconButton.filledTonal(
+                    onPressed: _randomize,
+                    tooltip: 'Randomize Mode',
+                    icon: const Icon(Icons.casino),
+                  ),
+                  const SizedBox(width: 8),
+                ] else
+                  const Spacer(),
+                // Collapsible HUD toggle button (always accessible)
+                IconButton.filledTonal(
+                  onPressed: () => setState(() => _hudVisible = !_hudVisible),
+                  tooltip: _hudVisible ? 'Hide Controls' : 'Show Controls',
+                  style: IconButton.styleFrom(
+                    backgroundColor: _hudVisible
+                        ? null
+                        : Colors.white.withValues(alpha: 0.08),
+                  ),
+                  icon: Icon(
+                    _hudVisible
+                        ? Icons.visibility_off_outlined
+                        : Icons.visibility_outlined,
                   ),
                 ),
-                if (_pins.isNotEmpty) ...[
-                  TextButton.icon(
-                    onPressed: _clearPins,
-                    icon: const Icon(Icons.push_pin_outlined, size: 16),
-                    label: Text('CLEAR (${_pins.length})'),
-                    style: TextButton.styleFrom(
-                      foregroundColor: const Color(0xFFFF2DD2),
-                      backgroundColor:
-                          const Color(0xFFFF2DD2).withValues(alpha: 0.14),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                    ),
-                  ).animate().fadeIn(duration: 200.ms).scale(),
-                  const SizedBox(width: 8),
-                ],
-                IconButton.filledTonal(
-                      onPressed: _randomize,
-                      icon: const Icon(Icons.casino),
-                    )
-                    .animate()
-                    .fadeIn(delay: 600.ms)
-                    .scale(delay: 600.ms, curve: Curves.elasticOut),
               ],
             ),
           ),
           const Expanded(child: IgnorePointer(child: SizedBox.expand())),
-          _buildPanel(),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 350),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            transitionBuilder: (child, anim) => SlideTransition(
+              position: Tween<Offset>(
+                begin: const Offset(0, 1),
+                end: Offset.zero,
+              ).animate(anim),
+              child: FadeTransition(opacity: anim, child: child),
+            ),
+            child: _hudVisible
+                ? _buildPanel()
+                : const SizedBox.shrink(key: ValueKey('hidden-hud')),
+          ),
         ],
       ),
     );
@@ -614,12 +735,13 @@ class _HomeScreenState extends State<HomeScreen>
     final presets = isCircle ? _circlePresets : _squarePresets;
 
     return ClipRRect(
+      key: const ValueKey('visible-hud'),
       borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
       child: BackdropFilter(
         filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
         child: Container(
           width: double.infinity,
-          padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 22),
           decoration: BoxDecoration(
             color: Colors.white.withValues(alpha: 0.06),
             borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
@@ -628,6 +750,64 @@ class _HomeScreenState extends State<HomeScreen>
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              // ---- Color Palette Selector Row ----
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: List.generate(_palettes.length, (i) {
+                  final pal = _palettes[i];
+                  final selected = i == _paletteIndex;
+                  return GestureDetector(
+                    onTap: () => _selectPalette(i),
+                    child: AnimatedContainer(
+                      duration: 250.ms,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: selected
+                            ? pal.primary.withValues(alpha: 0.2)
+                            : Colors.white.withValues(alpha: 0.04),
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(
+                          color: selected
+                              ? pal.primary
+                              : Colors.white.withValues(alpha: 0.12),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 12,
+                            height: 12,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              gradient: LinearGradient(
+                                colors: [pal.primary, pal.secondary],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            pal.name,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 1.4,
+                              color: selected ? Colors.white : Colors.white60,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                }),
+              ),
+              const SizedBox(height: 12),
+              // ---- Mode & Physics Toggles ----
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -670,8 +850,9 @@ class _HomeScreenState extends State<HomeScreen>
                     _togglePinMode,
                   ),
                 ],
-              ).animate().fadeIn(delay: 200.ms).slideY(begin: -0.3),
-              const SizedBox(height: 14),
+              ),
+              const SizedBox(height: 12),
+              // ---- Harmonic Mode Presets ----
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -684,7 +865,7 @@ class _HomeScreenState extends State<HomeScreen>
                     ),
                 ],
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
               _buildSlider(
                 label: isCircle ? 'RAD' : 'N',
                 value: _n,
@@ -723,36 +904,25 @@ class _HomeScreenState extends State<HomeScreen>
           ),
         ),
       ),
-    )
-        .animate()
-        .slideY(begin: 1, duration: 600.ms, curve: Curves.easeOutBack)
-        .fadeIn(duration: 400.ms);
+    );
   }
 
   Widget _presetChip((String, double, double) preset, int i) {
     final (label, n, m) = preset;
     final active = (n - _toN).abs() < 0.01 && (m - _toM).abs() < 0.01;
     return ActionChip(
-          label: Text(
-            label,
-            style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
-          ),
-          backgroundColor: active
-              ? Colors.cyanAccent.withValues(alpha: 0.25)
-              : Colors.white.withValues(alpha: 0.05),
-          side: BorderSide(
-            color:
-                active ? Colors.cyanAccent : Colors.white.withValues(alpha: 0.15),
-          ),
-          onPressed: () => _setMode(n, m),
-        )
-        .animate()
-        .fadeIn(delay: (700 + i * 60).ms)
-        .slideY(
-          begin: 0.2,
-          delay: (700 + i * 60).ms,
-          curve: Curves.easeOutBack,
-        );
+      label: Text(
+        label,
+        style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+      ),
+      backgroundColor: active
+          ? _curColorA.withValues(alpha: 0.25)
+          : Colors.white.withValues(alpha: 0.05),
+      side: BorderSide(
+        color: active ? _curColorA : Colors.white.withValues(alpha: 0.15),
+      ),
+      onPressed: () => _setMode(n, m),
+    );
   }
 
   Widget _toggleButton(
@@ -766,12 +936,10 @@ class _HomeScreenState extends State<HomeScreen>
       child: AnimatedContainer(
         duration: 250.ms,
         curve: Curves.easeOut,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
         decoration: BoxDecoration(
           gradient: active
-              ? const LinearGradient(
-                  colors: [Color(0xFF00E5FF), Color(0xFFFF2DD2)],
-                )
+              ? LinearGradient(colors: [_curColorA, _curColorB])
               : null,
           color: active ? null : Colors.white.withValues(alpha: 0.05),
           borderRadius: BorderRadius.circular(14),
@@ -783,7 +951,7 @@ class _HomeScreenState extends State<HomeScreen>
           boxShadow: active
               ? [
                   BoxShadow(
-                    color: const Color(0xFF00E5FF).withValues(alpha: 0.3),
+                    color: _curColorA.withValues(alpha: 0.3),
                     blurRadius: 12,
                     spreadRadius: 1,
                   ),
@@ -804,7 +972,7 @@ class _HomeScreenState extends State<HomeScreen>
               style: TextStyle(
                 fontSize: 10.5,
                 fontWeight: FontWeight.w800,
-                letterSpacing: 1.5,
+                letterSpacing: 1.4,
                 color: active ? Colors.black : Colors.white70,
               ),
             ),
@@ -842,7 +1010,7 @@ class _HomeScreenState extends State<HomeScreen>
             min: min,
             max: max,
             divisions: discrete ? (max - min).toInt() : null,
-            activeColor: const Color(0xFF00E5FF),
+            activeColor: _curColorA,
             inactiveColor: Colors.white.withValues(alpha: 0.12),
             onChanged: onChanged,
           ),
