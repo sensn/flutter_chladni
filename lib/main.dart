@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:fftea/fftea.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
+import 'package:record/record.dart';
 
 void main() => runApp(const ChladniApp());
 
@@ -57,6 +60,8 @@ class _HomeScreenState extends State<HomeScreen>
     with TickerProviderStateMixin {
   static const int _maxPins = 4;
   static const double _pinHitRadius = 38.0;
+  static const int _fftSize = 1024;
+  static const int _sampleRate = 44100;
 
   static const _palettes = <_ColorPalette>[
     _ColorPalette(
@@ -90,11 +95,11 @@ class _HomeScreenState extends State<HomeScreen>
 
   late final AnimationController _timeCtrl;
   late final AnimationController _paramCtrl;
-  late final AnimationController _plateCtrl;   // drives uPlate crossfade
-  late final AnimationController _maskCtrl;    // drives uMask fullscreen <-> disk
-  late final AnimationController _touchCtrl;   // drives uPointerStrength decay
-  late final AnimationController _pinModeCtrl; // drives uPinMode clamp <-> driver
-  late final AnimationController _themeCtrl;   // drives smooth palette transitions
+  late final AnimationController _plateCtrl;
+  late final AnimationController _maskCtrl;
+  late final AnimationController _touchCtrl;
+  late final AnimationController _pinModeCtrl;
+  late final AnimationController _themeCtrl;
 
   double _fromN = 1, _fromM = 2, _toN = 1, _toM = 2;
   double _n = 1, _m = 2;
@@ -130,6 +135,18 @@ class _HomeScreenState extends State<HomeScreen>
   bool _autoSweep = false;
   int _sweepIndex = 0;
   Timer? _sweepDwellTimer;
+
+  // Live PipeWire / Audio Reactive state
+  final AudioRecorder _recorder = AudioRecorder();
+  final FFT _fft = FFT(_fftSize);
+  final List<double> _sampleRing = [];
+  StreamSubscription<Uint8List>? _audioSub;
+  List<InputDevice> _inputDevices = [];
+  InputDevice? _selectedDevice;
+  bool _audioReactive = false;
+  double _audioLevel = 0.0;
+  double _dominantHz = 0.0;
+  String? _audioError;
 
   static const _squarePresets = <(String, double, double)>[
     ('1 : 2', 1, 2),
@@ -246,6 +263,7 @@ class _HomeScreenState extends State<HomeScreen>
     );
 
     _loadShader();
+    _refreshAudioDevices();
   }
 
   Future<void> _loadShader() async {
@@ -255,6 +273,203 @@ class _HomeScreenState extends State<HomeScreen>
     } catch (e, st) {
       debugPrint('SHADER LOAD ERROR: $e\n$st');
       if (mounted) setState(() => _shaderError = e.toString());
+    }
+  }
+
+  Future<void> _refreshAudioDevices() async {
+    try {
+      final devices = await _recorder.listInputDevices();
+      if (!mounted) return;
+      setState(() {
+        _inputDevices = devices;
+        if (_selectedDevice == null ||
+            !devices.any((d) => d.id == _selectedDevice!.id)) {
+          // Prefer PipeWire / PulseAudio Monitor device automatically
+          final monitor = devices.where(
+            (d) => d.label.toLowerCase().contains('monitor'),
+          );
+          _selectedDevice = monitor.isNotEmpty
+              ? monitor.first
+              : (devices.isNotEmpty ? devices.first : null);
+        }
+      });
+    } catch (e) {
+      debugPrint('AUDIO DEVICE LIST ERROR: $e');
+    }
+  }
+
+  Future<void> _toggleAudio() async {
+    if (_audioReactive) {
+      await _stopAudio();
+    } else {
+      await _startAudio();
+    }
+  }
+
+  Future<void> _startAudio() async {
+    _stopAutoSweep();
+    _paramCtrl.stop();
+    setState(() => _audioError = null);
+
+    try {
+      await _refreshAudioDevices();
+      final hasPerm = await _recorder.hasPermission();
+      if (!hasPerm) {
+        if (mounted) setState(() => _audioError = 'Microphone/Monitor permission denied');
+        return;
+      }
+
+      await _audioSub?.cancel();
+      _sampleRing.clear();
+
+      final stream = await _recorder.startStream(
+        RecordConfig(
+          encoder: AudioEncoder.pcm16bits,
+          sampleRate: _sampleRate,
+          numChannels: 1,
+          device: _selectedDevice,
+        ),
+      );
+
+      _audioSub = stream.listen(
+        _processPcmChunk,
+        onError: (Object err) {
+          debugPrint('AUDIO STREAM ERROR: $err');
+          if (mounted) {
+            setState(() {
+              _audioError = err.toString();
+              _audioReactive = false;
+            });
+          }
+        },
+      );
+
+      if (mounted) setState(() => _audioReactive = true);
+    } catch (e) {
+      debugPrint('AUDIO START ERROR: $e');
+      if (mounted) {
+        setState(() {
+          _audioError = e.toString();
+          _audioReactive = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _stopAudio() async {
+    await _audioSub?.cancel();
+    _audioSub = null;
+    try {
+      if (await _recorder.isRecording()) {
+        await _recorder.stop();
+      }
+    } catch (_) {}
+    if (mounted) {
+      setState(() {
+        _audioReactive = false;
+        _audioLevel = 0.0;
+        _dominantHz = 0.0;
+      });
+    }
+  }
+
+  void _processPcmChunk(Uint8List bytes) {
+    if (!_audioReactive || !mounted) return;
+
+    // Decode 16-bit signed little-endian PCM samples into normalized [-1, 1] floats
+    final byteData = ByteData.sublistView(bytes);
+    final sampleCount = bytes.lengthInBytes ~/ 2;
+    for (int i = 0; i < sampleCount; i++) {
+      final sample = byteData.getInt16(i * 2, Endian.little) / 32768.0;
+      _sampleRing.add(sample);
+    }
+
+    if (_sampleRing.length < _fftSize) return;
+
+    // Take latest _fftSize samples and keep a 50% overlap for smooth responsiveness
+    final window = Float64List(_fftSize);
+    final start = _sampleRing.length - _fftSize;
+    double sumSquares = 0.0;
+    for (int i = 0; i < _fftSize; i++) {
+      final v = _sampleRing[start + i];
+      sumSquares += v * v;
+      // Apply Hann window to reduce spectral leakage
+      final hann = 0.5 * (1.0 - math.cos(2.0 * math.pi * i / (_fftSize - 1)));
+      window[i] = v * hann;
+    }
+    _sampleRing.removeRange(0, _sampleRing.length - (_fftSize ~/ 2));
+
+    final rms = math.sqrt(sumSquares / _fftSize);
+    final freqBins = _fft.realFft(window);
+    final mags = freqBins.discardConjugates().magnitudes();
+
+    const hzPerBin = _sampleRate / _fftSize; // ~43.07 Hz per bin
+    double bassEnergy = 0.0;
+    double trebleEnergy = 0.0;
+    double peakMag = 0.0;
+    int peakBin = 1;
+
+    // Analyze 40 Hz to 4,000 Hz
+    final minBin = (40 / hzPerBin).floor().clamp(1, mags.length - 1);
+    final maxBin = (4000 / hzPerBin).ceil().clamp(minBin + 1, mags.length);
+    final splitBin = (260 / hzPerBin).round();
+
+    for (int b = minBin; b < maxBin; b++) {
+      final mag = mags[b];
+      if (mag > peakMag) {
+        peakMag = mag;
+        peakBin = b;
+      }
+      if (b < splitBin) {
+        bassEnergy += mag;
+      } else {
+        trebleEnergy += mag;
+      }
+    }
+
+    final bnds = _bounds;
+    final normLevel = (rms * 5.5).clamp(0.0, 1.0);
+    final peakHz = peakBin * hzPerBin;
+
+    // Map bass energy + pitch to N, and treble energy + pitch to M
+    final bassNorm = (bassEnergy / 45.0).clamp(0.0, 1.0);
+    final trebleNorm = (trebleEnergy / 55.0).clamp(0.0, 1.0);
+    final pitchNorm = ((math.log(peakHz.clamp(40.0, 2500.0)) - math.log(40.0)) /
+            (math.log(2500.0) - math.log(40.0)))
+        .clamp(0.0, 1.0);
+
+    double targetN = ui.lerpDouble(
+      bnds.nMin,
+      bnds.nMax,
+      (bassNorm * 0.65 + pitchNorm * 0.35).clamp(0.0, 1.0),
+    )!;
+    double targetM = ui.lerpDouble(
+      bnds.mMin,
+      bnds.mMax,
+      (trebleNorm * 0.65 + pitchNorm * 0.35).clamp(0.0, 1.0),
+    )!;
+
+    if (_stepSliders) {
+      targetN = targetN.roundToDouble();
+      targetM = targetM.roundToDouble();
+    }
+
+    final targetMorph = (0.15 + normLevel * 0.85).clamp(0.0, 1.0);
+
+    setState(() {
+      _audioLevel = ui.lerpDouble(_audioLevel, normLevel, 0.35)!;
+      _dominantHz = normLevel > 0.03 ? peakHz : 0.0;
+      _n = _fromN = _toN = ui.lerpDouble(_n, targetN, 0.18)!;
+      _m = _fromM = _toM = ui.lerpDouble(_m, targetM, 0.18)!;
+      _morph = ui.lerpDouble(_morph, targetMorph, 0.22)!;
+    });
+  }
+
+  Future<void> _selectDevice(InputDevice? device) async {
+    if (device == null || device.id == _selectedDevice?.id) return;
+    setState(() => _selectedDevice = device);
+    if (_audioReactive) {
+      await _startAudio();
     }
   }
 
@@ -283,6 +498,7 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   void _toggleAutoSweep() {
+    if (_audioReactive) _stopAudio();
     setState(() => _autoSweep = !_autoSweep);
     _sweepDwellTimer?.cancel();
     if (_autoSweep) {
@@ -329,6 +545,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   void _setMode(double n, double m) {
     _stopAutoSweep();
+    if (_audioReactive) _stopAudio();
     _animateMode(n, m);
   }
 
@@ -441,7 +658,7 @@ class _HomeScreenState extends State<HomeScreen>
     if (_autoSweep) {
       _sweepDwellTimer?.cancel();
       _advanceSweep();
-    } else {
+    } else if (!_audioReactive) {
       final b = _bounds;
       final clampedN = _n.clamp(b.nMin, b.nMax).toDouble();
       final clampedM = _m.clamp(b.mMin, b.mMax).toDouble();
@@ -482,6 +699,8 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void dispose() {
     _sweepDwellTimer?.cancel();
+    _audioSub?.cancel();
+    _recorder.dispose();
     _timeCtrl.dispose();
     _paramCtrl.dispose();
     _plateCtrl.dispose();
@@ -576,15 +795,12 @@ class _HomeScreenState extends State<HomeScreen>
             shader
               ..setFloat(20, (_draggedPinIndex ?? -1).toDouble())
               ..setFloat(21, _pinMode)
-              // uColorA (float 22..24)
               ..setFloat(22, _curColorA.r)
               ..setFloat(23, _curColorA.g)
               ..setFloat(24, _curColorA.b)
-              // uColorB (float 25..27)
               ..setFloat(25, _curColorB.r)
               ..setFloat(26, _curColorB.g)
               ..setFloat(27, _curColorB.b)
-              // uBg (float 28..30)
               ..setFloat(28, _curBg.r)
               ..setFloat(29, _curBg.g)
               ..setFloat(30, _curBg.b);
@@ -604,8 +820,13 @@ class _HomeScreenState extends State<HomeScreen>
     final modeText = isCircle
         ? 'mode J_${_m.toStringAsFixed(_stepSliders ? 0 : 1)}(k_${_n.toStringAsFixed(_stepSliders ? 0 : 1)}r)·cos(mθ)'
         : 'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}';
-    final statusSuffix =
-        _autoSweep ? 'auto-harmonic sweep' : 'double-tap pin · drag to slide';
+    final statusSuffix = _audioReactive
+        ? (_dominantHz > 0
+            ? 'live audio · ${_dominantHz.toStringAsFixed(0)} Hz'
+            : 'listening to PipeWire...')
+        : (_autoSweep
+            ? 'auto-harmonic sweep'
+            : 'double-tap pin · drag to slide');
 
     return SafeArea(
       child: Column(
@@ -656,7 +877,7 @@ class _HomeScreenState extends State<HomeScreen>
                           '$modeText  ·  $statusSuffix',
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            color: _autoSweep
+                            color: (_autoSweep || _audioReactive)
                                 ? _curColorA.withValues(alpha: 0.9)
                                 : Colors.white.withValues(alpha: 0.5),
                             fontSize: 12,
@@ -690,7 +911,6 @@ class _HomeScreenState extends State<HomeScreen>
                   const SizedBox(width: 8),
                 ] else
                   const Spacer(),
-                // Collapsible HUD toggle button (always accessible)
                 IconButton.filledTonal(
                   onPressed: () => setState(() => _hudVisible = !_hudVisible),
                   tooltip: _hudVisible ? 'Hide Controls' : 'Show Controls',
@@ -750,62 +970,74 @@ class _HomeScreenState extends State<HomeScreen>
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // ---- Color Palette Selector Row ----
+              // ---- Color Palette & PipeWire Audio Device Bar ----
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 alignment: WrapAlignment.center,
-                children: List.generate(_palettes.length, (i) {
-                  final pal = _palettes[i];
-                  final selected = i == _paletteIndex;
-                  return GestureDetector(
-                    onTap: () => _selectPalette(i),
-                    child: AnimatedContainer(
-                      duration: 250.ms,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: selected
-                            ? pal.primary.withValues(alpha: 0.2)
-                            : Colors.white.withValues(alpha: 0.04),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(
-                          color: selected
-                              ? pal.primary
-                              : Colors.white.withValues(alpha: 0.12),
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  ...List.generate(_palettes.length, (i) {
+                    final pal = _palettes[i];
+                    final selected = i == _paletteIndex;
+                    return GestureDetector(
+                      onTap: () => _selectPalette(i),
+                      child: AnimatedContainer(
+                        duration: 250.ms,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 6,
                         ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 12,
-                            height: 12,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              gradient: LinearGradient(
-                                colors: [pal.primary, pal.secondary],
+                        decoration: BoxDecoration(
+                          color: selected
+                              ? pal.primary.withValues(alpha: 0.2)
+                              : Colors.white.withValues(alpha: 0.04),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: selected
+                                ? pal.primary
+                                : Colors.white.withValues(alpha: 0.12),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 12,
+                              height: 12,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: LinearGradient(
+                                  colors: [pal.primary, pal.secondary],
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            pal.name,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 1.4,
-                              color: selected ? Colors.white : Colors.white60,
+                            const SizedBox(width: 6),
+                            Text(
+                              pal.name,
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 1.4,
+                                color: selected ? Colors.white : Colors.white60,
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
-                  );
-                }),
+                    );
+                  }),
+                  if (_inputDevices.isNotEmpty) _buildDeviceDropdown(),
+                ],
               ),
+              if (_audioError != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    _audioError!,
+                    style: const TextStyle(color: Colors.redAccent, fontSize: 11),
+                  ),
+                ),
               const SizedBox(height: 12),
               // ---- Mode & Physics Toggles ----
               Wrap(
@@ -849,8 +1081,26 @@ class _HomeScreenState extends State<HomeScreen>
                     _driverPins,
                     _togglePinMode,
                   ),
+                  _toggleButton(
+                    'AUDIO',
+                    _audioReactive ? Icons.graphic_eq : Icons.mic_none,
+                    _audioReactive,
+                    _toggleAudio,
+                  ),
                 ],
               ),
+              if (_audioReactive) ...[
+                const SizedBox(height: 10),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(
+                    value: _audioLevel,
+                    minHeight: 4,
+                    backgroundColor: Colors.white.withValues(alpha: 0.1),
+                    valueColor: AlwaysStoppedAnimation<Color>(_curColorA),
+                  ),
+                ),
+              ],
               const SizedBox(height: 12),
               // ---- Harmonic Mode Presets ----
               Wrap(
@@ -874,6 +1124,7 @@ class _HomeScreenState extends State<HomeScreen>
                 discrete: _stepSliders,
                 onChanged: (v) {
                   _stopAutoSweep();
+                  if (_audioReactive) _stopAudio();
                   setState(() {
                     _n = _fromN = _toN = v;
                   });
@@ -887,6 +1138,7 @@ class _HomeScreenState extends State<HomeScreen>
                 discrete: _stepSliders,
                 onChanged: (v) {
                   _stopAutoSweep();
+                  if (_audioReactive) _stopAudio();
                   setState(() {
                     _m = _fromM = _toM = v;
                   });
@@ -907,9 +1159,54 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
+  Widget _buildDeviceDropdown() {
+    return Container(
+      height: 28,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.05),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(
+          color: _audioReactive
+              ? _curColorA.withValues(alpha: 0.6)
+              : Colors.white.withValues(alpha: 0.14),
+        ),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<InputDevice>(
+          value: _selectedDevice,
+          isDense: true,
+          dropdownColor: const Color(0xFF101324),
+          icon: Icon(
+            Icons.keyboard_arrow_down,
+            size: 16,
+            color: Colors.white.withValues(alpha: 0.7),
+          ),
+          style: const TextStyle(fontSize: 11, color: Colors.white70),
+          items: _inputDevices.map((d) {
+            final isMonitor = d.label.toLowerCase().contains('monitor');
+            return DropdownMenuItem<InputDevice>(
+              value: d,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 210),
+                child: Text(
+                  isMonitor ? '🔊 ${d.label}' : '🎙 ${d.label}',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            );
+          }).toList(),
+          onChanged: _selectDevice,
+        ),
+      ),
+    );
+  }
+
   Widget _presetChip((String, double, double) preset, int i) {
     final (label, n, m) = preset;
-    final active = (n - _toN).abs() < 0.01 && (m - _toM).abs() < 0.01;
+    final active = !_audioReactive &&
+        (n - _toN).abs() < 0.01 &&
+        (m - _toM).abs() < 0.01;
     return ActionChip(
       label: Text(
         label,
