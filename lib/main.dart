@@ -49,9 +49,10 @@ class _HomeScreenState extends State<HomeScreen>
 
   late final AnimationController _timeCtrl;
   late final AnimationController _paramCtrl;
-  late final AnimationController _plateCtrl; // drives uPlate crossfade
-  late final AnimationController _maskCtrl;  // drives uMask fullscreen <-> disk
-  late final AnimationController _touchCtrl; // drives uPointerStrength decay
+  late final AnimationController _plateCtrl;   // drives uPlate crossfade
+  late final AnimationController _maskCtrl;    // drives uMask fullscreen <-> disk
+  late final AnimationController _touchCtrl;   // drives uPointerStrength decay
+  late final AnimationController _pinModeCtrl; // drives uPinMode clamp <-> driver
 
   double _fromN = 1, _fromM = 2, _toN = 1, _toM = 2;
   double _n = 1, _m = 2;
@@ -59,6 +60,7 @@ class _HomeScreenState extends State<HomeScreen>
 
   double _fromPlate = 0, _toPlate = 0, _plate = 0;
   double _fromMask = 0, _toMask = 0, _mask = 0;
+  double _fromPinMode = 0, _toPinMode = 0, _pinMode = 0;
 
   Offset _pointer = Offset.zero;
   Offset? _lastTapDown;
@@ -68,6 +70,7 @@ class _HomeScreenState extends State<HomeScreen>
   PlateShape _shape = PlateShape.square;
   bool _circularMask = false;
   bool _stepSliders = false;
+  bool _driverPins = false;
 
   // Auto-harmonic sweep state
   bool _autoSweep = false;
@@ -92,7 +95,6 @@ class _HomeScreenState extends State<HomeScreen>
     ('r4 m5', 5, 4),
   ];
 
-  // Extended harmonic sequences for auto-sweep
   static const _squareSweepSequence = <(double, double)>[
     (1, 2),
     (2, 3),
@@ -164,6 +166,15 @@ class _HomeScreenState extends State<HomeScreen>
         });
       });
 
+    _pinModeCtrl = AnimationController.unbounded(vsync: this)
+      ..addListener(() {
+        final t =
+            Curves.easeInOutCubic.transform(_pinModeCtrl.value.clamp(0, 1));
+        setState(() {
+          _pinMode = ui.lerpDouble(_fromPinMode, _toPinMode, t) ?? _toPinMode;
+        });
+      });
+
     _touchCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 900),
@@ -181,6 +192,14 @@ class _HomeScreenState extends State<HomeScreen>
       debugPrint('SHADER LOAD ERROR: $e\n$st');
       if (mounted) setState(() => _shaderError = e.toString());
     }
+  }
+
+  void _togglePinMode() {
+    setState(() => _driverPins = !_driverPins);
+    _fromPinMode = _pinMode;
+    _toPinMode = _driverPins ? 1.0 : 0.0;
+    _pinModeCtrl.value = 0;
+    _pinModeCtrl.animateTo(1, duration: 500.ms, curve: Curves.easeInOutCubic);
   }
 
   void _toggleAutoSweep() {
@@ -387,6 +406,7 @@ class _HomeScreenState extends State<HomeScreen>
     _paramCtrl.dispose();
     _plateCtrl.dispose();
     _maskCtrl.dispose();
+    _pinModeCtrl.dispose();
     _touchCtrl.dispose();
     super.dispose();
   }
@@ -444,6 +464,7 @@ class _HomeScreenState extends State<HomeScreen>
         _paramCtrl,
         _plateCtrl,
         _maskCtrl,
+        _pinModeCtrl,
         _touchCtrl,
       ]),
       builder: (context, _) {
@@ -469,7 +490,9 @@ class _HomeScreenState extends State<HomeScreen>
               shader.setFloat(13 + i * 2, pin.dy);
             }
 
-            shader.setFloat(20, (_draggedPinIndex ?? -1).toDouble());
+            shader
+              ..setFloat(20, (_draggedPinIndex ?? -1).toDouble())
+              ..setFloat(21, _pinMode);
 
             return CustomPaint(
               size: Size(constraints.maxWidth, constraints.maxHeight),
@@ -639,6 +662,12 @@ class _HomeScreenState extends State<HomeScreen>
                     Icons.waves,
                     _autoSweep,
                     _toggleAutoSweep,
+                  ),
+                  _toggleButton(
+                    _driverPins ? 'PIN: DRIVER' : 'PIN: CLAMP',
+                    _driverPins ? Icons.wifi_tethering : Icons.push_pin,
+                    _driverPins,
+                    _togglePinMode,
                   ),
                 ],
               ).animate().fadeIn(delay: 200.ms).slideY(begin: -0.3),
