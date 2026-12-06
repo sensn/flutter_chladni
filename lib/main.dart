@@ -40,6 +40,8 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen>
     with TickerProviderStateMixin {
+  static const int _maxPins = 4;
+
   ui.FragmentProgram? _program;
   String? _shaderError;
 
@@ -57,6 +59,8 @@ class _HomeScreenState extends State<HomeScreen>
   double _fromMask = 0, _toMask = 0, _mask = 0;
 
   Offset _pointer = Offset.zero;
+  Offset? _lastTapDown;
+  final List<Offset> _pins = [];
 
   PlateShape _shape = PlateShape.square;
   bool _circularMask = false;
@@ -156,6 +160,25 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
+  void _togglePinAt(Offset pos) {
+    setState(() {
+      // Remove existing pin if double-tapping within 36px of it
+      final existingIdx = _pins.indexWhere((p) => (p - pos).distance < 36);
+      if (existingIdx != -1) {
+        _pins.removeAt(existingIdx);
+      } else {
+        if (_pins.length >= _maxPins) {
+          _pins.removeAt(0); // Replace oldest pin
+        }
+        _pins.add(pos);
+      }
+    });
+  }
+
+  void _clearPins() {
+    setState(() => _pins.clear());
+  }
+
   void _setMode(double n, double m) {
     _fromN = _n;
     _fromM = _m;
@@ -250,13 +273,20 @@ class _HomeScreenState extends State<HomeScreen>
             const Center(child: CircularProgressIndicator())
           else
             Positioned.fill(
-              child: Listener(
+              child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
-                onPointerDown: (e) => _onPointerActive(e.localPosition),
-                onPointerMove: (e) => _onPointerActive(e.localPosition),
-                onPointerUp: (_) => _onPointerRelease(),
-                onPointerCancel: (_) => _onPointerRelease(),
-                child: _buildCanvas(),
+                onDoubleTapDown: (d) => _lastTapDown = d.localPosition,
+                onDoubleTap: () {
+                  if (_lastTapDown != null) _togglePinAt(_lastTapDown!);
+                },
+                child: Listener(
+                  behavior: HitTestBehavior.translucent,
+                  onPointerDown: (e) => _onPointerActive(e.localPosition),
+                  onPointerMove: (e) => _onPointerActive(e.localPosition),
+                  onPointerUp: (_) => _onPointerRelease(),
+                  onPointerCancel: (_) => _onPointerRelease(),
+                  child: _buildCanvas(),
+                ),
               ),
             ),
           Positioned.fill(child: _buildOverlay()),
@@ -288,7 +318,15 @@ class _HomeScreenState extends State<HomeScreen>
               ..setFloat(7, _mask)
               ..setFloat(8, _pointer.dx)
               ..setFloat(9, _pointer.dy)
-              ..setFloat(10, _touchCtrl.value);
+              ..setFloat(10, _touchCtrl.value)
+              ..setFloat(11, _pins.length.toDouble());
+
+            // Populate uPins[0..3] (floats 12..19)
+            for (int i = 0; i < _maxPins; i++) {
+              final pin = i < _pins.length ? _pins[i] : Offset.zero;
+              shader.setFloat(12 + i * 2, pin.dx);
+              shader.setFloat(13 + i * 2, pin.dy);
+            }
 
             return CustomPaint(
               size: Size(constraints.maxWidth, constraints.maxHeight),
@@ -333,35 +371,54 @@ class _HomeScreenState extends State<HomeScreen>
                     .animate()
                     .fadeIn(duration: 400.ms),
                 const SizedBox(width: 14),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                          'CHLADNI PLATE',
-                          style: Theme.of(context).textTheme.titleMedium!
-                              .copyWith(
-                                letterSpacing: 4,
-                                fontWeight: FontWeight.w800,
-                              ),
-                        )
-                        .animate()
-                        .fadeIn(duration: 500.ms)
-                        .slideX(begin: -0.2, curve: Curves.easeOut)
-                        .then(delay: 300.ms)
-                        .shimmer(duration: 1200.ms, color: Colors.cyanAccent),
-                    Text(
-                      isCircle
-                          ? 'mode J_${_m.toStringAsFixed(_stepSliders ? 0 : 1)}(k_${_n.toStringAsFixed(_stepSliders ? 0 : 1)}r)·cos(mθ)  ·  Bessel'
-                          : 'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}  ·  touch plate to damp',
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.5),
-                        fontSize: 12,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                    ).animate().fadeIn(delay: 300.ms),
-                  ],
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                            'CHLADNI PLATE',
+                            style: Theme.of(context).textTheme.titleMedium!
+                                .copyWith(
+                                  letterSpacing: 4,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                          )
+                          .animate()
+                          .fadeIn(duration: 500.ms)
+                          .slideX(begin: -0.2, curve: Curves.easeOut)
+                          .then(delay: 300.ms)
+                          .shimmer(duration: 1200.ms, color: Colors.cyanAccent),
+                      Text(
+                        isCircle
+                            ? 'mode J_${_m.toStringAsFixed(_stepSliders ? 0 : 1)}(k_${_n.toStringAsFixed(_stepSliders ? 0 : 1)}r)·cos(mθ)  ·  double-tap to pin'
+                            : 'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}  ·  double-tap to pin',
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.5),
+                          fontSize: 12,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ).animate().fadeIn(delay: 300.ms),
+                    ],
+                  ),
                 ),
-                const Spacer(),
+                if (_pins.isNotEmpty) ...[
+                  TextButton.icon(
+                    onPressed: _clearPins,
+                    icon: const Icon(Icons.push_pin_outlined, size: 16),
+                    label: Text('CLEAR (${_pins.length})'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: const Color(0xFFFF2DD2),
+                      backgroundColor:
+                          const Color(0xFFFF2DD2).withValues(alpha: 0.14),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                    ),
+                  ).animate().fadeIn(duration: 200.ms).scale(),
+                  const SizedBox(width: 8),
+                ],
                 IconButton.filledTonal(
                       onPressed: _randomize,
                       icon: const Icon(Icons.casino),
@@ -372,7 +429,7 @@ class _HomeScreenState extends State<HomeScreen>
               ],
             ),
           ),
-          // Allow pointer touches in the middle empty area to pass straight through to the Listener
+          // Allow pointer touches and double-taps in the middle area to pass through
           const Expanded(child: IgnorePointer(child: SizedBox.expand())),
           _buildPanel(),
         ],
