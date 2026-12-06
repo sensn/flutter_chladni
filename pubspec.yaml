@@ -1,0 +1,16 @@
+name: chladni_next
+publish_to: 'none'
+version: 1.0.0
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_animate: ^4.5.0
+
+flutter:
+  uses-material-design: true
+  shaders:
+    - shaders/chladni.frag
