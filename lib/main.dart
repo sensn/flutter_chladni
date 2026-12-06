@@ -28,6 +28,9 @@ class ChladniApp extends StatelessWidget {
   }
 }
 
+/// Plate physics equation selector.
+enum PlateShape { square, circular }
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -35,17 +38,28 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
+class _HomeScreenState extends State<HomeScreen>
+    with TickerProviderStateMixin {
   ui.FragmentProgram? _program;
   String? _shaderError;
 
   late final AnimationController _timeCtrl;
   late final AnimationController _paramCtrl;
+  late final AnimationController _plateCtrl; // drives uPlate crossfade
+  late final AnimationController _maskCtrl;  // drives uMask fullscreen <-> disk
+
   double _fromN = 1, _fromM = 2, _toN = 1, _toM = 2;
   double _n = 1, _m = 2;
   double _morph = 0.6;
 
-  static const _presets = <(String, double, double)>[
+  double _fromPlate = 0, _toPlate = 0, _plate = 0;
+  double _fromMask = 0, _toMask = 0, _mask = 0;
+
+  PlateShape _shape = PlateShape.square;
+  bool _circularMask = false;
+  bool _stepSliders = false;
+
+  static const _squarePresets = <(String, double, double)>[
     ('1 : 2', 1, 2),
     ('2 : 3', 2, 3),
     ('3 : 5', 3, 5),
@@ -53,6 +67,20 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     ('5 : 6', 5, 6),
     ('7 : 9', 7, 9),
   ];
+
+  static const _circlePresets = <(String, double, double)>[
+    ('⊙ r1', 0, 1),
+    ('r2 m1', 1, 2),
+    ('r2 m2', 2, 2),
+    ('r3 m3', 3, 3),
+    ('r3 m4', 4, 3),
+    ('r4 m5', 5, 4),
+  ];
+
+  ({double nMin, double nMax, double mMin, double mMax}) get _bounds =>
+      _shape == PlateShape.square
+          ? (nMin: 1, nMax: 12, mMin: 1, mMax: 12)
+          : (nMin: 1, nMax: 5, mMin: 0, mMax: 8);
 
   @override
   void initState() {
@@ -68,6 +96,22 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         setState(() {
           _n = ui.lerpDouble(_fromN, _toN, t) ?? _toN;
           _m = ui.lerpDouble(_fromM, _toM, t) ?? _toM;
+        });
+      });
+
+    _plateCtrl = AnimationController.unbounded(vsync: this)
+      ..addListener(() {
+        final t = Curves.easeInOutCubic.transform(_plateCtrl.value.clamp(0, 1));
+        setState(() {
+          _plate = ui.lerpDouble(_fromPlate, _toPlate, t) ?? _toPlate;
+        });
+      });
+
+    _maskCtrl = AnimationController.unbounded(vsync: this)
+      ..addListener(() {
+        final t = Curves.easeInOutCubic.transform(_maskCtrl.value.clamp(0, 1));
+        setState(() {
+          _mask = ui.lerpDouble(_fromMask, _toMask, t) ?? _toMask;
         });
       });
 
@@ -93,13 +137,60 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     _paramCtrl.animateTo(1, duration: 1200.ms, curve: Curves.easeInOutCubic);
   }
 
+  void _setMask(bool circular) {
+    if (circular == _circularMask) return;
+    setState(() => _circularMask = circular);
+    _fromMask = _mask;
+    _toMask = circular ? 1.0 : 0.0;
+    _maskCtrl.value = 0;
+    _maskCtrl.animateTo(1, duration: 600.ms, curve: Curves.easeInOutCubic);
+  }
+
+  void _setPlate(PlateShape shape) {
+    if (shape == _shape) return;
+    final isCirc = shape == PlateShape.circular;
+    setState(() => _shape = shape);
+
+    _fromPlate = _plate;
+    _toPlate = isCirc ? 1.0 : 0.0;
+    _plateCtrl.value = 0;
+    _plateCtrl.animateTo(1, duration: 800.ms, curve: Curves.easeInOutCubic);
+
+    // Sync default boundary mask with chosen plate geometry (still toggleable manually)
+    _setMask(isCirc);
+
+    final b = _bounds;
+    final clampedN = _n.clamp(b.nMin, b.nMax).toDouble();
+    final clampedM = _m.clamp(b.mMin, b.mMax).toDouble();
+    _setMode(
+      _stepSliders ? clampedN.roundToDouble() : clampedN,
+      _stepSliders ? clampedM.roundToDouble() : clampedM,
+    );
+  }
+
+  void _toggleStepSliders() {
+    setState(() {
+      _stepSliders = !_stepSliders;
+      if (_stepSliders) {
+        _n = _fromN = _toN = _n.roundToDouble();
+        _m = _fromM = _toM = _m.roundToDouble();
+      }
+    });
+  }
+
   void _randomize() {
+    final b = _bounds;
     int r(int max) => 1 + math.Random().nextInt(max);
     double nextN, nextM;
-    do {
-      nextN = r(9).toDouble();
-      nextM = r(9).toDouble();
-    } while (nextN == nextM); // Avoid n == m where cos(n*x)*cos(m*y) - cos(m*x)*cos(n*y) == 0 everywhere
+    if (_shape == PlateShape.square) {
+      do {
+        nextN = r(b.nMax.toInt()).toDouble();
+        nextM = r(b.mMax.toInt()).toDouble();
+      } while (nextN == nextM);
+    } else {
+      nextN = b.nMin + math.Random().nextInt(b.nMax.toInt());
+      nextM = math.Random().nextInt(b.mMax.toInt() + 1).toDouble();
+    }
     _setMode(nextN, nextM);
   }
 
@@ -107,6 +198,8 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   void dispose() {
     _timeCtrl.dispose();
     _paramCtrl.dispose();
+    _plateCtrl.dispose();
+    _maskCtrl.dispose();
     super.dispose();
   }
 
@@ -137,7 +230,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
   Widget _buildCanvas() {
     return AnimatedBuilder(
-      animation: Listenable.merge([_timeCtrl, _paramCtrl]),
+      animation: Listenable.merge([_timeCtrl, _paramCtrl, _plateCtrl, _maskCtrl]),
       builder: (context, _) {
         return LayoutBuilder(
           builder: (context, constraints) {
@@ -147,7 +240,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
               ..setFloat(2, _timeCtrl.value * 86400)
               ..setFloat(3, _n)
               ..setFloat(4, _m)
-              ..setFloat(5, _morph);
+              ..setFloat(5, _morph)
+              ..setFloat(6, _plate)
+              ..setFloat(7, _mask);
 
             return CustomPaint(
               size: Size(constraints.maxWidth, constraints.maxHeight),
@@ -160,6 +255,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   }
 
   Widget _buildOverlay() {
+    final isCircle = _shape == PlateShape.circular;
     return SafeArea(
       child: Column(
         children: [
@@ -175,8 +271,8 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                         ),
                         borderRadius: BorderRadius.circular(14),
                       ),
-                      child: const Icon(
-                        Icons.graphic_eq,
+                      child: Icon(
+                        isCircle ? Icons.circle_outlined : Icons.crop_square,
                         color: Colors.black,
                         size: 20,
                       ),
@@ -208,7 +304,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                         .then(delay: 300.ms)
                         .shimmer(duration: 1200.ms, color: Colors.cyanAccent),
                     Text(
-                      'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}  ·  resonance field',
+                      isCircle
+                          ? 'mode J_${_m.toStringAsFixed(_stepSliders ? 0 : 1)}(k_${_n.toStringAsFixed(_stepSliders ? 0 : 1)}r)·cos(mθ)  ·  Bessel'
+                          : 'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}  ·  resonance field',
                       style: TextStyle(
                         color: Colors.white.withValues(alpha: 0.5),
                         fontSize: 12,
@@ -236,11 +334,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   }
 
   Widget _buildPanel() {
-    final glass = BoxDecoration(
-      color: Colors.white.withValues(alpha: 0.06),
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-      border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-    );
+    final b = _bounds;
+    final isCircle = _shape == PlateShape.circular;
+    final presets = isCircle ? _circlePresets : _squarePresets;
 
     return ClipRRect(
       borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
@@ -249,59 +345,77 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         child: Container(
           width: double.infinity,
           padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
-          decoration: glass,
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.06),
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+          ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              // ---- geometry, viewport mask, and slider step toggles ----
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 alignment: WrapAlignment.center,
-                children: List.generate(_presets.length, (i) {
-                  final (label, n, m) = _presets[i];
-                  final active =
-                      (n - _toN).abs() < 0.01 && (m - _toM).abs() < 0.01;
-                  return ActionChip(
-                        label: Text(
-                          label,
-                          style: const TextStyle(
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                        backgroundColor: active
-                            ? Colors.cyanAccent.withValues(alpha: 0.25)
-                            : Colors.white.withValues(alpha: 0.05),
-                        side: BorderSide(
-                          color: active
-                              ? Colors.cyanAccent
-                              : Colors.white.withValues(alpha: 0.15),
-                        ),
-                        onPressed: () => _setMode(n, m),
-                      )
-                      .animate()
-                      .fadeIn(delay: (700 + i * 60).ms)
-                      .slideY(
-                        begin: 0.2,
-                        delay: (700 + i * 60).ms,
-                        curve: Curves.easeOutBack,
-                      );
-                }),
+                children: [
+                  _toggleButton(
+                    'SQUARE',
+                    Icons.crop_square,
+                    _shape == PlateShape.square,
+                    () => _setPlate(PlateShape.square),
+                  ),
+                  _toggleButton(
+                    'CIRCULAR',
+                    Icons.circle_outlined,
+                    _shape == PlateShape.circular,
+                    () => _setPlate(PlateShape.circular),
+                  ),
+                  _toggleButton(
+                    _circularMask ? 'DISK RIM' : 'FULLSCREEN',
+                    _circularMask ? Icons.vignette : Icons.fullscreen,
+                    _circularMask,
+                    () => _setMask(!_circularMask),
+                  ),
+                  _toggleButton(
+                    _stepSliders ? 'STEP' : 'SMOOTH',
+                    _stepSliders ? Icons.stairs : Icons.tune,
+                    _stepSliders,
+                    _toggleStepSliders,
+                  ),
+                ],
+              ).animate().fadeIn(delay: 200.ms).slideY(begin: -0.3),
+              const SizedBox(height: 14),
+              // ---- presets ----
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  for (var i = 0; i < presets.length; i++)
+                    KeyedSubtree(
+                      key: ValueKey('$_shape-preset-$i'),
+                      child: _presetChip(presets[i], i),
+                    ),
+                ],
               ),
               const SizedBox(height: 16),
               _buildSlider(
-                label: 'N',
+                label: isCircle ? 'RAD' : 'N',
                 value: _n,
-                min: 1,
-                max: 12,
+                min: b.nMin,
+                max: b.nMax,
+                discrete: _stepSliders,
                 onChanged: (v) => setState(() {
                   _n = _fromN = _toN = v;
                 }),
               ),
               _buildSlider(
-                label: 'M',
+                label: isCircle ? 'ANG' : 'M',
                 value: _m,
-                min: 1,
-                max: 12,
+                min: b.mMin,
+                max: b.mMax,
+                discrete: _stepSliders,
                 onChanged: (v) => setState(() {
                   _m = _fromM = _toM = v;
                 }),
@@ -311,6 +425,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                 value: _morph,
                 min: 0,
                 max: 1,
+                discrete: false,
                 onChanged: (v) => setState(() => _morph = v),
               ),
             ],
@@ -323,11 +438,97 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         .fadeIn(duration: 400.ms);
   }
 
+  Widget _presetChip((String, double, double) preset, int i) {
+    final (label, n, m) = preset;
+    final active = (n - _toN).abs() < 0.01 && (m - _toM).abs() < 0.01;
+    return ActionChip(
+          label: Text(
+            label,
+            style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]),
+          ),
+          backgroundColor: active
+              ? Colors.cyanAccent.withValues(alpha: 0.25)
+              : Colors.white.withValues(alpha: 0.05),
+          side: BorderSide(
+            color:
+                active ? Colors.cyanAccent : Colors.white.withValues(alpha: 0.15),
+          ),
+          onPressed: () => _setMode(n, m),
+        )
+        .animate()
+        .fadeIn(delay: (700 + i * 60).ms)
+        .slideY(
+          begin: 0.2,
+          delay: (700 + i * 60).ms,
+          curve: Curves.easeOutBack,
+        );
+  }
+
+  Widget _toggleButton(
+    String label,
+    IconData icon,
+    bool active,
+    VoidCallback onTap,
+  ) {
+    return GestureDetector(
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: 250.ms,
+        curve: Curves.easeOut,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+        decoration: BoxDecoration(
+          gradient: active
+              ? const LinearGradient(
+                  colors: [Color(0xFF00E5FF), Color(0xFFFF2DD2)],
+                )
+              : null,
+          color: active ? null : Colors.white.withValues(alpha: 0.05),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: active
+                ? Colors.transparent
+                : Colors.white.withValues(alpha: 0.15),
+          ),
+          boxShadow: active
+              ? [
+                  BoxShadow(
+                    color: const Color(0xFF00E5FF).withValues(alpha: 0.3),
+                    blurRadius: 12,
+                    spreadRadius: 1,
+                  ),
+                ]
+              : null,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 15,
+              color: active ? Colors.black : Colors.white.withValues(alpha: 0.6),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 1.5,
+                color: active ? Colors.black : Colors.white70,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildSlider({
     required String label,
     required double value,
     required double min,
     required double max,
+    required bool discrete,
     required ValueChanged<double> onChanged,
   }) {
     return Row(
@@ -349,6 +550,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             value: value.clamp(min, max),
             min: min,
             max: max,
+            divisions: discrete ? (max - min).toInt() : null,
             activeColor: const Color(0xFF00E5FF),
             inactiveColor: Colors.white.withValues(alpha: 0.12),
             onChanged: onChanged,
@@ -357,7 +559,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         SizedBox(
           width: 42,
           child: Text(
-            value.toStringAsFixed(2),
+            value.toStringAsFixed(discrete ? 0 : 2),
             textAlign: TextAlign.right,
             style: TextStyle(
               fontSize: 12,
