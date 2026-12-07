@@ -1,5 +1,3 @@
-Here is a complete, ready-to-paste README.md tailored directly to your Chladni Plate application.
-markdown
 # Chladni · Next-Gen
 
 An interactive, GPU-accelerated **Chladni acoustic resonance visualizer** built with **Flutter** and **GLSL fragment shaders**, featuring real-time FFT audio reactivity with native **PipeWire** graph routing on Linux and cross-platform audio capture fallback.
