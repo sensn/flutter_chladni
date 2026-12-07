@@ -4,6 +4,9 @@ markdown
 
 An interactive, GPU-accelerated **Chladni acoustic resonance visualizer** built with **Flutter** and **GLSL fragment shaders**, featuring real-time FFT audio reactivity with native **PipeWire** graph routing on Linux and cross-platform audio capture fallback.
 
+![Chladni Plate Visualizer](image.png)
+
+
 # Linux (with native PipeWire per-app capture)
 flutter run -d linux --release
 GDK_BACKEND=x11 flutter run -d linux --release
