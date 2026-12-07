@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -6,7 +8,6 @@ import 'dart:ui' as ui;
 import 'package:fftea/fftea.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
-import 'package:record/record.dart';
 
 void main() => runApp(const ChladniApp());
 
@@ -32,8 +33,32 @@ class ChladniApp extends StatelessWidget {
   }
 }
 
-/// Plate physics equation selector.
 enum PlateShape { square, circular }
+
+enum _PipeWireTargetKind { monitorSource, appStream, micSource }
+
+class _PipeWireTarget {
+  final String id; // unique key for dropdown
+  final String label;
+  final _PipeWireTargetKind kind;
+  final String sourceName; // Pulse/PipeWire source name (e.g., alsa_output...monitor)
+  final String? sinkInputId; // Set when targeting a specific app stream (e.g., Firefox)
+
+  const _PipeWireTarget({
+    required this.id,
+    required this.label,
+    required this.kind,
+    required this.sourceName,
+    this.sinkInputId,
+  });
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) || (other is _PipeWireTarget && other.id == id);
+
+  @override
+  int get hashCode => id.hashCode;
+}
 
 class _ColorPalette {
   final String name;
@@ -136,13 +161,16 @@ class _HomeScreenState extends State<HomeScreen>
   int _sweepIndex = 0;
   Timer? _sweepDwellTimer;
 
-  // Live PipeWire / Audio Reactive state
-  final AudioRecorder _recorder = AudioRecorder();
+  // PipeWire Monitor & App Client Capture state
   final FFT _fft = FFT(_fftSize);
   final List<double> _sampleRing = [];
-  StreamSubscription<Uint8List>? _audioSub;
-  List<InputDevice> _inputDevices = [];
-  InputDevice? _selectedDevice;
+  Process? _parecordProc;
+  StreamSubscription<List<int>>? _audioSub;
+  List<_PipeWireTarget> _pwTargets = [];
+  _PipeWireTarget? _selectedTarget;
+  String? _teeModuleId; // Temporary combined sink module when isolating a single app
+  String? _movedSinkInputId;
+  String? _originalAppSink;
   bool _audioReactive = false;
   double _audioLevel = 0.0;
   double _dominantHz = 0.0;
@@ -263,7 +291,7 @@ class _HomeScreenState extends State<HomeScreen>
     );
 
     _loadShader();
-    _refreshAudioDevices();
+    _refreshPipeWireTargets();
   }
 
   Future<void> _loadShader() async {
@@ -276,25 +304,139 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  Future<void> _refreshAudioDevices() async {
+  /// Queries PipeWire/PulseAudio for:
+  /// 1. Output monitor sources (system audio)
+  /// 2. Active playback clients (Firefox, Chromium, Spotify, etc.)
+  /// 3. Hardware microphones
+  Future<void> _refreshPipeWireTargets() async {
+    final discovered = <_PipeWireTarget>[];
+
     try {
-      final devices = await _recorder.listInputDevices();
-      if (!mounted) return;
-      setState(() {
-        _inputDevices = devices;
-        if (_selectedDevice == null ||
-            !devices.any((d) => d.id == _selectedDevice!.id)) {
-          // Prefer PipeWire / PulseAudio Monitor device automatically
-          final monitor = devices.where(
-            (d) => d.label.toLowerCase().contains('monitor'),
-          );
-          _selectedDevice = monitor.isNotEmpty
-              ? monitor.first
-              : (devices.isNotEmpty ? devices.first : null);
+      // 1. Get all sources (including .monitor sources) via pactl JSON or text
+      final srcRes = await Process.run('pactl', ['list', 'sources']);
+      if (srcRes.exitCode == 0) {
+        final blocks = (srcRes.stdout as String).split('Source #');
+        for (final block in blocks.skip(1)) {
+          final nameMatch = RegExp(r'Name:\s*(.+)').firstMatch(block);
+          final descMatch = RegExp(r'Description:\s*(.+)').firstMatch(block);
+          if (nameMatch == null) continue;
+          final name = nameMatch.group(1)!.trim();
+          if (name.startsWith('chladni_tap')) continue; // skip our own virtual tap
+          final desc = descMatch?.group(1)?.trim() ?? name;
+          final isMonitor = name.endsWith('.monitor');
+
+          discovered.add(_PipeWireTarget(
+            id: 'src:$name',
+            label: desc,
+            kind: isMonitor
+                ? _PipeWireTargetKind.monitorSource
+                : _PipeWireTargetKind.micSource,
+            sourceName: name,
+          ));
         }
-      });
+      }
+
+      // 2. Get active playback clients (Firefox, mpv, Spotify, etc.) via pactl list sink-inputs
+      final appRes = await Process.run('pactl', ['list', 'sink-inputs']);
+      if (appRes.exitCode == 0) {
+        final blocks = (appRes.stdout as String).split('Sink Input #');
+        for (final block in blocks.skip(1)) {
+          final idMatch = RegExp(r'^(\d+)').firstMatch(block.trim());
+          final appMatch =
+              RegExp(r'application\.name\s*=\s*"([^"]+)"').firstMatch(block);
+          final mediaMatch =
+              RegExp(r'media\.name\s*=\s*"([^"]+)"').firstMatch(block);
+          if (idMatch == null) continue;
+
+          final inputId = idMatch.group(1)!;
+          final appName = appMatch?.group(1) ?? 'Audio App #$inputId';
+          final mediaName = mediaMatch?.group(1);
+          final label = (mediaName != null &&
+                  mediaName.isNotEmpty &&
+                  mediaName != appName)
+              ? '$appName — $mediaName'
+              : appName;
+
+          discovered.add(_PipeWireTarget(
+            id: 'app:$inputId:$appName',
+            label: label,
+            kind: _PipeWireTargetKind.appStream,
+            sourceName: 'chladni_tap.monitor',
+            sinkInputId: inputId,
+          ));
+        }
+      }
     } catch (e) {
-      debugPrint('AUDIO DEVICE LIST ERROR: $e');
+      debugPrint('PIPEWIRE QUERY ERROR: $e');
+    }
+
+    // Sort: Monitor sources first, then App streams, then Mics
+    discovered.sort((a, b) => a.kind.index.compareTo(b.kind.index));
+
+    if (!mounted) return;
+    setState(() {
+      _pwTargets = discovered;
+      if (_selectedTarget != null) {
+        // Keep user's previous choice even across AUDIO off/on toggles
+        final match = discovered.where((t) => t.id == _selectedTarget!.id);
+        if (match.isNotEmpty) {
+          _selectedTarget = match.first;
+        }
+      }
+      if (_selectedTarget == null && discovered.isNotEmpty) {
+        _selectedTarget = discovered.first;
+      }
+    });
+  }
+
+  /// Creates a virtual PipeWire tee sink (`chladni_tap`) that plays to your speakers
+  /// while giving us an isolated `.monitor` source for just that chosen app (e.g., Firefox).
+  Future<String> _setupAppIsolationTap(_PipeWireTarget appTarget) async {
+    await _teardownAppIsolationTap();
+
+    // Find current default sink so the user still hears Firefox while we tap it
+    final infoRes = await Process.run('pactl', ['get-default-sink']);
+    final defaultSink = (infoRes.stdout as String).trim();
+    _originalAppSink = defaultSink;
+
+    // Load module-combine-sink with a single slave (your speakers) -> creates `chladni_tap` + `chladni_tap.monitor`
+    final modRes = await Process.run('pactl', [
+      'load-module',
+      'module-combine-sink',
+      'sink_name=chladni_tap',
+      'sink_properties=device.description="Chladni_App_Tap"',
+      if (defaultSink.isNotEmpty) 'slaves=$defaultSink',
+    ]);
+
+    if (modRes.exitCode == 0) {
+      _teeModuleId = (modRes.stdout as String).trim();
+      if (appTarget.sinkInputId != null) {
+        await Process.run(
+          'pactl',
+          ['move-sink-input', appTarget.sinkInputId!, 'chladni_tap'],
+        );
+        _movedSinkInputId = appTarget.sinkInputId;
+      }
+      return 'chladni_tap.monitor';
+    }
+
+    // Fallback to default monitor if combine-sink module isn't available
+    return '$defaultSink.monitor';
+  }
+
+  Future<void> _teardownAppIsolationTap() async {
+    if (_movedSinkInputId != null &&
+        _originalAppSink != null &&
+        _originalAppSink!.isNotEmpty) {
+      await Process.run(
+        'pactl',
+        ['move-sink-input', _movedSinkInputId!, _originalAppSink!],
+      );
+      _movedSinkInputId = null;
+    }
+    if (_teeModuleId != null && _teeModuleId!.isNotEmpty) {
+      await Process.run('pactl', ['unload-module', _teeModuleId!]);
+      _teeModuleId = null;
     }
   }
 
@@ -312,29 +454,45 @@ class _HomeScreenState extends State<HomeScreen>
     setState(() => _audioError = null);
 
     try {
-      await _refreshAudioDevices();
-      final hasPerm = await _recorder.hasPermission();
-      if (!hasPerm) {
-        if (mounted) setState(() => _audioError = 'Microphone/Monitor permission denied');
-        return;
+      await _refreshPipeWireTargets();
+      await _stopAudio(keepFlag: true);
+
+      final target = _selectedTarget;
+      String recordSource;
+      if (target != null && target.kind == _PipeWireTargetKind.appStream) {
+        recordSource = await _setupAppIsolationTap(target);
+      } else if (target != null) {
+        recordSource = target.sourceName;
+      } else {
+        final defSink =
+            (await Process.run('pactl', ['get-default-sink'])).stdout as String;
+        recordSource = '${defSink.trim()}.monitor';
       }
 
-      await _audioSub?.cancel();
       _sampleRing.clear();
 
-      final stream = await _recorder.startStream(
-        RecordConfig(
-          encoder: AudioEncoder.pcm16bits,
-          sampleRate: _sampleRate,
-          numChannels: 1,
-          device: _selectedDevice,
-        ),
-      );
+      // Launch parecord pinned explicitly to `recordSource` so WirePlumber never resets it to mic
+      final proc = await Process.start('parecord', [
+        '--raw',
+        '--format=s16le',
+        '--rate=$_sampleRate',
+        '--channels=1',
+        '--latency-msec=25',
+        '--client-name=Chladni Plate',
+        '--stream-name=Chladni FFT Capture',
+        '--device=$recordSource',
+      ]);
+      _parecordProc = proc;
 
-      _audioSub = stream.listen(
+      proc.stderr.transform(utf8.decoder).listen((err) {
+        if (err.trim().isNotEmpty) {
+          debugPrint('PARECORD STDERR: $err');
+        }
+      });
+
+      _audioSub = proc.stdout.listen(
         _processPcmChunk,
         onError: (Object err) {
-          debugPrint('AUDIO STREAM ERROR: $err');
           if (mounted) {
             setState(() {
               _audioError = err.toString();
@@ -342,29 +500,33 @@ class _HomeScreenState extends State<HomeScreen>
             });
           }
         },
+        onDone: () {
+          if (mounted && _audioReactive) {
+            setState(() => _audioReactive = false);
+          }
+        },
       );
 
       if (mounted) setState(() => _audioReactive = true);
     } catch (e) {
-      debugPrint('AUDIO START ERROR: $e');
+      debugPrint('PIPEWIRE CAPTURE ERROR: $e');
       if (mounted) {
         setState(() {
-          _audioError = e.toString();
+          _audioError = 'Failed to start parecord: $e';
           _audioReactive = false;
         });
       }
     }
   }
 
-  Future<void> _stopAudio() async {
+  Future<void> _stopAudio({bool keepFlag = false}) async {
     await _audioSub?.cancel();
     _audioSub = null;
-    try {
-      if (await _recorder.isRecording()) {
-        await _recorder.stop();
-      }
-    } catch (_) {}
-    if (mounted) {
+    _parecordProc?.kill(ProcessSignal.sigterm);
+    _parecordProc = null;
+    await _teardownAppIsolationTap();
+
+    if (!keepFlag && mounted) {
       setState(() {
         _audioReactive = false;
         _audioLevel = 0.0;
@@ -373,10 +535,11 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  void _processPcmChunk(Uint8List bytes) {
+  void _processPcmChunk(List<int> rawBytes) {
     if (!_audioReactive || !mounted) return;
 
-    // Decode 16-bit signed little-endian PCM samples into normalized [-1, 1] floats
+    final bytes =
+        rawBytes is Uint8List ? rawBytes : Uint8List.fromList(rawBytes);
     final byteData = ByteData.sublistView(bytes);
     final sampleCount = bytes.lengthInBytes ~/ 2;
     for (int i = 0; i < sampleCount; i++) {
@@ -386,14 +549,12 @@ class _HomeScreenState extends State<HomeScreen>
 
     if (_sampleRing.length < _fftSize) return;
 
-    // Take latest _fftSize samples and keep a 50% overlap for smooth responsiveness
     final window = Float64List(_fftSize);
     final start = _sampleRing.length - _fftSize;
     double sumSquares = 0.0;
     for (int i = 0; i < _fftSize; i++) {
       final v = _sampleRing[start + i];
       sumSquares += v * v;
-      // Apply Hann window to reduce spectral leakage
       final hann = 0.5 * (1.0 - math.cos(2.0 * math.pi * i / (_fftSize - 1)));
       window[i] = v * hann;
     }
@@ -403,13 +564,12 @@ class _HomeScreenState extends State<HomeScreen>
     final freqBins = _fft.realFft(window);
     final mags = freqBins.discardConjugates().magnitudes();
 
-    const hzPerBin = _sampleRate / _fftSize; // ~43.07 Hz per bin
+    const hzPerBin = _sampleRate / _fftSize;
     double bassEnergy = 0.0;
     double trebleEnergy = 0.0;
     double peakMag = 0.0;
     int peakBin = 1;
 
-    // Analyze 40 Hz to 4,000 Hz
     final minBin = (40 / hzPerBin).floor().clamp(1, mags.length - 1);
     final maxBin = (4000 / hzPerBin).ceil().clamp(minBin + 1, mags.length);
     final splitBin = (260 / hzPerBin).round();
@@ -431,7 +591,6 @@ class _HomeScreenState extends State<HomeScreen>
     final normLevel = (rms * 5.5).clamp(0.0, 1.0);
     final peakHz = peakBin * hzPerBin;
 
-    // Map bass energy + pitch to N, and treble energy + pitch to M
     final bassNorm = (bassEnergy / 45.0).clamp(0.0, 1.0);
     final trebleNorm = (trebleEnergy / 55.0).clamp(0.0, 1.0);
     final pitchNorm = ((math.log(peakHz.clamp(40.0, 2500.0)) - math.log(40.0)) /
@@ -465,9 +624,9 @@ class _HomeScreenState extends State<HomeScreen>
     });
   }
 
-  Future<void> _selectDevice(InputDevice? device) async {
-    if (device == null || device.id == _selectedDevice?.id) return;
-    setState(() => _selectedDevice = device);
+  Future<void> _selectTarget(_PipeWireTarget? target) async {
+    if (target == null || target == _selectedTarget) return;
+    setState(() => _selectedTarget = target);
     if (_audioReactive) {
       await _startAudio();
     }
@@ -700,7 +859,8 @@ class _HomeScreenState extends State<HomeScreen>
   void dispose() {
     _sweepDwellTimer?.cancel();
     _audioSub?.cancel();
-    _recorder.dispose();
+    _parecordProc?.kill(ProcessSignal.sigterm);
+    _teardownAppIsolationTap();
     _timeCtrl.dispose();
     _paramCtrl.dispose();
     _plateCtrl.dispose();
@@ -822,7 +982,7 @@ class _HomeScreenState extends State<HomeScreen>
         : 'mode ${_n.toStringAsFixed(2)} : ${_m.toStringAsFixed(2)}';
     final statusSuffix = _audioReactive
         ? (_dominantHz > 0
-            ? 'live audio · ${_dominantHz.toStringAsFixed(0)} Hz'
+            ? 'PipeWire · ${_dominantHz.toStringAsFixed(0)} Hz'
             : 'listening to PipeWire...')
         : (_autoSweep
             ? 'auto-harmonic sweep'
@@ -970,7 +1130,7 @@ class _HomeScreenState extends State<HomeScreen>
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // ---- Color Palette & PipeWire Audio Device Bar ----
+              // ---- Color Palette & PipeWire Monitor/App Selector Bar ----
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
@@ -1027,7 +1187,14 @@ class _HomeScreenState extends State<HomeScreen>
                       ),
                     );
                   }),
-                  if (_inputDevices.isNotEmpty) _buildDeviceDropdown(),
+                  if (_pwTargets.isNotEmpty) _buildPipeWireDropdown(),
+                  IconButton(
+                    onPressed: _refreshPipeWireTargets,
+                    tooltip: 'Refresh PipeWire Monitors & Apps',
+                    iconSize: 16,
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.refresh, color: Colors.white70),
+                  ),
                 ],
               ),
               if (_audioError != null)
@@ -1159,7 +1326,7 @@ class _HomeScreenState extends State<HomeScreen>
     );
   }
 
-  Widget _buildDeviceDropdown() {
+  Widget _buildPipeWireDropdown() {
     return Container(
       height: 28,
       padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -1173,8 +1340,8 @@ class _HomeScreenState extends State<HomeScreen>
         ),
       ),
       child: DropdownButtonHideUnderline(
-        child: DropdownButton<InputDevice>(
-          value: _selectedDevice,
+        child: DropdownButton<_PipeWireTarget>(
+          value: _selectedTarget,
           isDense: true,
           dropdownColor: const Color(0xFF101324),
           icon: Icon(
@@ -1183,20 +1350,24 @@ class _HomeScreenState extends State<HomeScreen>
             color: Colors.white.withValues(alpha: 0.7),
           ),
           style: const TextStyle(fontSize: 11, color: Colors.white70),
-          items: _inputDevices.map((d) {
-            final isMonitor = d.label.toLowerCase().contains('monitor');
-            return DropdownMenuItem<InputDevice>(
-              value: d,
+          items: _pwTargets.map((t) {
+            final prefix = switch (t.kind) {
+              _PipeWireTargetKind.monitorSource => '🔊 Monitor:',
+              _PipeWireTargetKind.appStream => '🎵 App:',
+              _PipeWireTargetKind.micSource => '🎙 Mic:',
+            };
+            return DropdownMenuItem<_PipeWireTarget>(
+              value: t,
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 210),
+                constraints: const BoxConstraints(maxWidth: 235),
                 child: Text(
-                  isMonitor ? '🔊 ${d.label}' : '🎙 ${d.label}',
+                  '$prefix ${t.label}',
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
             );
           }).toList(),
-          onChanged: _selectDevice,
+          onChanged: _selectTarget,
         ),
       ),
     );
