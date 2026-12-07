@@ -43,14 +43,18 @@ class _AudioTarget {
   final String id;
   final String label;
   final _AudioSourceKind kind;
-  final String sourceName; // PipeWire node ID or Pulse/PipeWire source name
-  final InputDevice? recordDevice; // Used on non-Linux platforms via package:record
+  final String nodeId; // PipeWire graph node ID
+  final String nodeName; // PipeWire node.name
+  final String matchKey; // Stable app/device identifier across tab restarts
+  final InputDevice? recordDevice; // Non-Linux fallback via package:record
 
   const _AudioTarget({
     required this.id,
     required this.label,
     required this.kind,
-    required this.sourceName,
+    required this.nodeId,
+    required this.nodeName,
+    required this.matchKey,
     this.recordDevice,
   });
 
@@ -89,6 +93,7 @@ class _HomeScreenState extends State<HomeScreen>
   static const double _pinHitRadius = 38.0;
   static const int _fftSize = 1024;
   static const int _sampleRate = 44100;
+  static const String _captureNodeName = 'chladni-capture';
 
   bool get _useNativePipeWire =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.linux;
@@ -166,15 +171,22 @@ class _HomeScreenState extends State<HomeScreen>
   int _sweepIndex = 0;
   Timer? _sweepDwellTimer;
 
-  // Audio capture state (Linux PipeWire native + package:record fallback)
+  // Audio capture state (Single persistent PipeWire node + auto-relinking + band smoothing)
   final AudioRecorder _recorder = AudioRecorder();
   final FFT _fft = FFT(_fftSize);
   final List<double> _sampleRing = [];
   Process? _linuxCaptureProc;
   StreamSubscription<List<int>>? _audioSub;
+  Timer? _relinkTimer;
+  bool _relinkInFlight = false;
   List<_AudioTarget> _audioTargets = [];
   _AudioTarget? _selectedTarget;
   bool _audioReactive = false;
+  double _audioGain = 1.4;
+  double _bandSmoothing = 0.65; // 0.05 = snappy, 0.95 = silky liquid inertia
+  double _smoothBass = 0.0;
+  double _smoothTreble = 0.0;
+  double _smoothPitch = 0.0;
   double _audioLevel = 0.0;
   double _dominantHz = 0.0;
   String? _audioError;
@@ -294,7 +306,26 @@ class _HomeScreenState extends State<HomeScreen>
     );
 
     _loadShader();
-    _refreshAudioTargets();
+    _cleanupStaleCaptureNodes().then((_) => _refreshAudioTargets());
+  }
+
+  /// Ensures zero orphaned `chladni-capture` processes or `chladni_tap` modules exist
+  Future<void> _cleanupStaleCaptureNodes() async {
+    if (!_useNativePipeWire) return;
+    try {
+      await Process.run('pkill', ['-9', '-f', _captureNodeName]);
+      final res = await Process.run('pactl', ['list', 'short', 'modules']);
+      if (res.exitCode == 0) {
+        for (final line in (res.stdout as String).split('\n')) {
+          if (line.contains('chladni_tap')) {
+            final modId = line.split('\t').first.trim();
+            if (modId.isNotEmpty) {
+              await Process.run('pactl', ['unload-module', modId]);
+            }
+          }
+        }
+      }
+    } catch (_) {}
   }
 
   Future<void> _loadShader() async {
@@ -307,83 +338,89 @@ class _HomeScreenState extends State<HomeScreen>
     }
   }
 
-  /// Discovers audio inputs:
-  /// - On Linux: Native PipeWire app streams (`pw-dump`) + output monitors & mics (`pactl`)
-  /// - On macOS / Windows / Android / iOS / Web: `package:record` input devices
+  /// Queries PipeWire's node graph via `pw-dump` for Apps, Output Monitors, and Mics.
   Future<void> _refreshAudioTargets() async {
     final discovered = <_AudioTarget>[];
 
     if (_useNativePipeWire) {
       try {
-        // 1. Native PipeWire graph query via `pw-dump` (finds Firefox, mpv, Spotify, Bitwig, etc.)
         final pwRes = await Process.run('pw-dump', []);
         if (pwRes.exitCode == 0) {
           final List<dynamic> objects = jsonDecode(pwRes.stdout as String);
           for (final obj in objects) {
             if (obj is! Map<String, dynamic>) continue;
             if (obj['type'] != 'PipeWire:Interface:Node') continue;
+
             final info = obj['info'] as Map<String, dynamic>?;
             final props = info?['props'] as Map<String, dynamic>?;
             if (props == null) continue;
 
+            final nodeId = obj['id']?.toString() ?? '';
             final mediaClass = props['media.class']?.toString() ?? '';
             final nodeName = props['node.name']?.toString() ?? '';
+            final nodeNick = props['node.nick']?.toString() ?? '';
+            final nodeDesc = props['node.description']?.toString() ?? '';
             final appName = props['application.name']?.toString() ?? '';
             final mediaName = props['media.name']?.toString() ?? '';
-            final nodeId = obj['id']?.toString() ?? '';
 
-            if (nodeName == 'chladni-capture' || appName == 'Chladni Plate') {
+            if (nodeName == _captureNodeName ||
+                nodeName.contains('chladni_tap') ||
+                appName == 'Chladni Plate') {
               continue;
             }
 
             if (mediaClass == 'Stream/Output/Audio') {
               final baseName = appName.isNotEmpty
                   ? appName
-                  : (nodeName.isNotEmpty ? nodeName : 'App #$nodeId');
+                  : (nodeNick.isNotEmpty ? nodeNick : nodeName);
               final label = (mediaName.isNotEmpty && mediaName != baseName)
                   ? '$baseName — $mediaName'
                   : baseName;
 
               discovered.add(_AudioTarget(
-                id: 'pw-app:$nodeId:$nodeName',
+                id: 'app:$nodeId:$nodeName',
                 label: label,
                 kind: _AudioSourceKind.appStream,
-                sourceName: nodeId,
+                nodeId: nodeId,
+                nodeName: nodeName,
+                matchKey: baseName.toLowerCase(),
+              ));
+            } else if (mediaClass == 'Audio/Sink') {
+              final label = nodeDesc.isNotEmpty
+                  ? nodeDesc
+                  : (nodeNick.isNotEmpty ? nodeNick : nodeName);
+
+              discovered.add(_AudioTarget(
+                id: 'mon:$nodeId:$nodeName',
+                label: label,
+                kind: _AudioSourceKind.monitorSource,
+                nodeId: nodeId,
+                nodeName: nodeName,
+                matchKey: nodeName.toLowerCase(),
+              ));
+            } else if (mediaClass == 'Audio/Source' ||
+                mediaClass == 'Audio/Source/Virtual') {
+              final label = nodeDesc.isNotEmpty
+                  ? nodeDesc
+                  : (nodeNick.isNotEmpty ? nodeNick : nodeName);
+
+              discovered.add(_AudioTarget(
+                id: 'mic:$nodeId:$nodeName',
+                label: label,
+                kind: _AudioSourceKind.micSource,
+                nodeId: nodeId,
+                nodeName: nodeName,
+                matchKey: nodeName.toLowerCase(),
               ));
             }
-          }
-        }
-
-        // 2. System Output Monitors & Hardware Mics via `pactl list sources`
-        final srcRes = await Process.run('pactl', ['list', 'sources']);
-        if (srcRes.exitCode == 0) {
-          final blocks = (srcRes.stdout as String).split('Source #');
-          for (final block in blocks.skip(1)) {
-            final nameMatch = RegExp(r'Name:\s*(.+)').firstMatch(block);
-            final descMatch = RegExp(r'Description:\s*(.+)').firstMatch(block);
-            if (nameMatch == null) continue;
-            final name = nameMatch.group(1)!.trim();
-            final desc = descMatch?.group(1)?.trim() ?? name;
-            final isMonitor = name.endsWith('.monitor');
-
-            discovered.add(_AudioTarget(
-              id: 'src:$name',
-              label: desc,
-              kind: isMonitor
-                  ? _AudioSourceKind.monitorSource
-                  : _AudioSourceKind.micSource,
-              sourceName: name,
-            ));
           }
         }
       } catch (e) {
         debugPrint('PIPEWIRE QUERY ERROR: $e');
       }
 
-      // Sort: Individual Apps first, then System Monitors, then Mics
       discovered.sort((a, b) => a.kind.index.compareTo(b.kind.index));
     } else {
-      // Cross-platform fallback via `package:record`
       try {
         final devices = await _recorder.listInputDevices();
         for (final d in devices) {
@@ -397,7 +434,9 @@ class _HomeScreenState extends State<HomeScreen>
             kind: isMonitor
                 ? _AudioSourceKind.monitorSource
                 : _AudioSourceKind.micSource,
-            sourceName: d.id,
+            nodeId: d.id,
+            nodeName: d.id,
+            matchKey: d.id.toLowerCase(),
             recordDevice: d,
           ));
         }
@@ -411,13 +450,205 @@ class _HomeScreenState extends State<HomeScreen>
     setState(() {
       _audioTargets = discovered;
       if (_selectedTarget != null) {
-        final match = discovered.where((t) => t.id == _selectedTarget!.id);
-        if (match.isNotEmpty) {
-          _selectedTarget = match.first;
+        // Match exact node ID first, or fall back to app/device matchKey if tab restarted
+        final exactMatch = discovered.where((t) => t.id == _selectedTarget!.id);
+        if (exactMatch.isNotEmpty) {
+          _selectedTarget = exactMatch.first;
+        } else {
+          final appMatch = discovered.where(
+            (t) =>
+                t.kind == _selectedTarget!.kind &&
+                t.matchKey == _selectedTarget!.matchKey,
+          );
+          if (appMatch.isNotEmpty) {
+            _selectedTarget = appMatch.first;
+          }
         }
       }
       if (_selectedTarget == null && discovered.isNotEmpty) {
         _selectedTarget = discovered.first;
+      }
+    });
+  }
+
+  /// Wires the chosen target's PipeWire output/monitor ports directly into our single
+  /// persistent `chladni-capture` node via `pw-link`, automatically recovering when
+  /// a browser tab or app creates a fresh stream node.
+  Future<void> _routePipeWireTarget(
+    _AudioTarget target, {
+    bool onlyIfDisconnected = false,
+  }) async {
+    if (!_useNativePipeWire) return;
+
+    try {
+      final pwRes = await Process.run('pw-dump', []);
+      if (pwRes.exitCode != 0) return;
+
+      final List<dynamic> objects = jsonDecode(pwRes.stdout as String);
+
+      // 1. Find our single `chladni-capture` node ID
+      String? captureNodeId;
+      for (final obj in objects) {
+        if (obj is! Map<String, dynamic>) continue;
+        if (obj['type'] != 'PipeWire:Interface:Node') continue;
+        final props = (obj['info'] as Map<String, dynamic>?)?['props']
+            as Map<String, dynamic>?;
+        if (props?['node.name'] == _captureNodeName) {
+          captureNodeId = obj['id']?.toString();
+          break;
+        }
+      }
+      if (captureNodeId == null) return;
+
+      // 2. Resolve target node ID (if original nodeId disappeared on tab restart,
+      //    find the newest active stream matching `target.matchKey`)
+      String? resolvedTargetNodeId;
+      final candidateNodes = <Map<String, String>>[];
+
+      for (final obj in objects) {
+        if (obj is! Map<String, dynamic>) continue;
+        if (obj['type'] != 'PipeWire:Interface:Node') continue;
+        final props = (obj['info'] as Map<String, dynamic>?)?['props']
+            as Map<String, dynamic>?;
+        if (props == null) continue;
+
+        final nId = obj['id']?.toString() ?? '';
+        final mediaClass = props['media.class']?.toString() ?? '';
+        final nodeName = props['node.name']?.toString() ?? '';
+        final nodeNick = props['node.nick']?.toString() ?? '';
+        final appName = props['application.name']?.toString() ?? '';
+        final mediaName = props['media.name']?.toString() ?? '';
+
+        if (nId == target.nodeId) {
+          resolvedTargetNodeId = nId;
+        }
+
+        if (target.kind == _AudioSourceKind.appStream &&
+            mediaClass == 'Stream/Output/Audio') {
+          final baseName = appName.isNotEmpty
+              ? appName
+              : (nodeNick.isNotEmpty ? nodeNick : nodeName);
+          if (baseName.toLowerCase() == target.matchKey) {
+            final label = (mediaName.isNotEmpty && mediaName != baseName)
+                ? '$baseName — $mediaName'
+                : baseName;
+            candidateNodes.add({
+              'id': nId,
+              'nodeName': nodeName,
+              'label': label,
+            });
+          }
+        } else if (target.kind != _AudioSourceKind.appStream &&
+            nodeName.toLowerCase() == target.matchKey) {
+          resolvedTargetNodeId = nId;
+        }
+      }
+
+      // If the original stream node vanished (e.g. Firefox tab reloaded), pick the new stream
+      if (resolvedTargetNodeId == null && candidateNodes.isNotEmpty) {
+        final replacement = candidateNodes.last;
+        resolvedTargetNodeId = replacement['id'];
+        if (mounted && resolvedTargetNodeId != null) {
+          final updated = _AudioTarget(
+            id: 'app:$resolvedTargetNodeId:${replacement['nodeName']}',
+            label: replacement['label'] ?? target.label,
+            kind: target.kind,
+            nodeId: resolvedTargetNodeId,
+            nodeName: replacement['nodeName'] ?? target.nodeName,
+            matchKey: target.matchKey,
+          );
+          setState(() => _selectedTarget = updated);
+          unawaited(_refreshAudioTargets());
+        }
+      }
+
+      if (resolvedTargetNodeId == null) return;
+
+      // 3. Check existing links into `chladni-capture`
+      final existingLinks = <Map<String, String>>[];
+      bool alreadyWiredToTarget = false;
+
+      for (final obj in objects) {
+        if (obj is! Map<String, dynamic>) continue;
+        if (obj['type'] != 'PipeWire:Interface:Link') continue;
+        final info = obj['info'] as Map<String, dynamic>?;
+        if (info?['input-node-id']?.toString() == captureNodeId) {
+          final outNode = info?['output-node-id']?.toString() ?? '';
+          final outPort = info?['output-port-id']?.toString() ?? '';
+          final inPort = info?['input-port-id']?.toString() ?? '';
+          existingLinks.add({'outPort': outPort, 'inPort': inPort});
+          if (outNode == resolvedTargetNodeId) {
+            alreadyWiredToTarget = true;
+          }
+        }
+      }
+
+      // If watcher sees the stream is already connected cleanly, do nothing
+      if (onlyIfDisconnected && alreadyWiredToTarget) return;
+
+      // 4. Collect input ports of `chladni-capture` and matching output ports of `target`
+      final captureInPorts = <String>[];
+      final targetOutPorts = <String>[];
+
+      for (final obj in objects) {
+        if (obj is! Map<String, dynamic>) continue;
+        if (obj['type'] != 'PipeWire:Interface:Port') continue;
+        final props = (obj['info'] as Map<String, dynamic>?)?['props']
+            as Map<String, dynamic>?;
+        if (props == null) continue;
+
+        final portId = obj['id']?.toString() ?? '';
+        final parentNodeId = props['node.id']?.toString() ?? '';
+        final direction = props['port.direction']?.toString() ?? '';
+        final isMonitorPort = props['port.monitor'] == true;
+
+        if (parentNodeId == captureNodeId && direction == 'in') {
+          captureInPorts.add(portId);
+        } else if (parentNodeId == resolvedTargetNodeId && direction == 'out') {
+          if (target.kind == _AudioSourceKind.monitorSource) {
+            if (isMonitorPort) targetOutPorts.add(portId);
+          } else {
+            if (!isMonitorPort) targetOutPorts.add(portId);
+          }
+        }
+      }
+
+      if (targetOutPorts.isEmpty || captureInPorts.isEmpty) return;
+
+      // 5. Disconnect stale links into `chladni-capture`
+      for (final link in existingLinks) {
+        final outPort = link['outPort']!;
+        final inPort = link['inPort']!;
+        if (outPort.isNotEmpty && inPort.isNotEmpty) {
+          await Process.run('pw-link', ['-d', outPort, inPort]);
+        }
+      }
+
+      // 6. Wire target output ports -> `chladni-capture` input ports
+      for (int i = 0; i < targetOutPorts.length; i++) {
+        final inPort = captureInPorts[i % captureInPorts.length];
+        await Process.run('pw-link', [targetOutPorts[i], inPort]);
+      }
+    } catch (e) {
+      debugPrint('PW-LINK ROUTE ERROR: $e');
+    }
+  }
+
+  void _startRelinkWatcher() {
+    _relinkTimer?.cancel();
+    if (!_useNativePipeWire) return;
+    _relinkTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) async {
+      if (!_audioReactive ||
+          _linuxCaptureProc == null ||
+          _selectedTarget == null ||
+          _relinkInFlight) {
+        return;
+      }
+      _relinkInFlight = true;
+      try {
+        await _routePipeWireTarget(_selectedTarget!, onlyIfDisconnected: true);
+      } finally {
+        _relinkInFlight = false;
       }
     });
   }
@@ -437,68 +668,62 @@ class _HomeScreenState extends State<HomeScreen>
 
     try {
       await _refreshAudioTargets();
-      await _stopAudio(keepFlag: true);
-      _sampleRing.clear();
-
       final target = _selectedTarget;
 
       if (_useNativePipeWire) {
-        Process proc;
-        if (target != null && target.kind == _AudioSourceKind.appStream) {
-          // Direct PipeWire stream capture: isolates ONLY the chosen app (e.g. Firefox)
-          proc = await Process.start('pw-record', [
+        if (_linuxCaptureProc == null) {
+          await _cleanupStaleCaptureNodes();
+          _sampleRing.clear();
+          _smoothBass = _smoothTreble = _smoothPitch = 0.0;
+
+          final proc = await Process.start('pw-record', [
             '--raw',
             '--format=s16',
             '--rate=$_sampleRate',
-            '--channels=1',
-            '--target=${target.sourceName}',
+            '--channels=2',
             '-P',
-            '{ application.name = "Chladni Plate", node.name = "chladni-capture" }',
+            '{ application.name = "Chladni Plate", node.name = "$_captureNodeName", node.autoconnect = false }',
             '-',
           ]);
-        } else {
-          // System monitor or hardware mic via parecord
-          final recordSource = target?.sourceName ??
-              '${((await Process.run('pactl', ['get-default-sink'])).stdout as String).trim()}.monitor';
+          _linuxCaptureProc = proc;
 
-          proc = await Process.start('parecord', [
-            '--raw',
-            '--format=s16le',
-            '--rate=$_sampleRate',
-            '--channels=1',
-            '--latency-msec=25',
-            '--client-name=Chladni Plate',
-            '--stream-name=Chladni FFT Capture',
-            '--device=$recordSource',
-          ]);
+          proc.stderr.transform(utf8.decoder).listen((err) {
+            if (err.trim().isNotEmpty) {
+              debugPrint('PW-RECORD STDERR: $err');
+            }
+          });
+
+          _audioSub = proc.stdout.listen(
+            (chunk) => _processPcmChunk(chunk, stereo: true),
+            onError: (Object err) {
+              if (mounted) {
+                setState(() {
+                  _audioError = err.toString();
+                  _audioReactive = false;
+                });
+              }
+            },
+            onDone: () {
+              _linuxCaptureProc = null;
+              _relinkTimer?.cancel();
+              if (mounted && _audioReactive) {
+                setState(() => _audioReactive = false);
+              }
+            },
+          );
+
+          await Future<void>.delayed(const Duration(milliseconds: 120));
         }
 
-        _linuxCaptureProc = proc;
-
-        proc.stderr.transform(utf8.decoder).listen((err) {
-          if (err.trim().isNotEmpty) {
-            debugPrint('PIPEWIRE CAPTURE STDERR: $err');
-          }
-        });
-
-        _audioSub = proc.stdout.listen(
-          _processPcmChunk,
-          onError: (Object err) {
-            if (mounted) {
-              setState(() {
-                _audioError = err.toString();
-                _audioReactive = false;
-              });
-            }
-          },
-          onDone: () {
-            if (mounted && _audioReactive) {
-              setState(() => _audioReactive = false);
-            }
-          },
-        );
+        if (target != null) {
+          await _routePipeWireTarget(target);
+        }
+        _startRelinkWatcher();
       } else {
-        // Non-Linux OS fallback via `package:record`
+        await _stopAudio(keepFlag: true);
+        _sampleRing.clear();
+        _smoothBass = _smoothTreble = _smoothPitch = 0.0;
+
         final hasPerm = await _recorder.hasPermission();
         if (!hasPerm) {
           if (mounted) {
@@ -517,7 +742,7 @@ class _HomeScreenState extends State<HomeScreen>
         );
 
         _audioSub = stream.listen(
-          _processPcmChunk,
+          (chunk) => _processPcmChunk(chunk, stereo: false),
           onError: (Object err) {
             if (mounted) {
               setState(() {
@@ -542,12 +767,15 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Future<void> _stopAudio({bool keepFlag = false}) async {
+    _relinkTimer?.cancel();
+    _relinkTimer = null;
     await _audioSub?.cancel();
     _audioSub = null;
 
     if (_useNativePipeWire) {
-      _linuxCaptureProc?.kill(ProcessSignal.sigterm);
+      _linuxCaptureProc?.kill(ProcessSignal.sigkill);
       _linuxCaptureProc = null;
+      await _cleanupStaleCaptureNodes();
     } else {
       try {
         if (await _recorder.isRecording()) {
@@ -561,20 +789,36 @@ class _HomeScreenState extends State<HomeScreen>
         _audioReactive = false;
         _audioLevel = 0.0;
         _dominantHz = 0.0;
+        _smoothBass = 0.0;
+        _smoothTreble = 0.0;
+        _smoothPitch = 0.0;
       });
     }
   }
 
-  void _processPcmChunk(List<int> rawBytes) {
+  void _processPcmChunk(List<int> rawBytes, {required bool stereo}) {
     if (!_audioReactive || !mounted) return;
 
     final bytes =
         rawBytes is Uint8List ? rawBytes : Uint8List.fromList(rawBytes);
     final byteData = ByteData.sublistView(bytes);
-    final sampleCount = bytes.lengthInBytes ~/ 2;
-    for (int i = 0; i < sampleCount; i++) {
-      final sample = byteData.getInt16(i * 2, Endian.little) / 32768.0;
-      _sampleRing.add(sample);
+
+    if (stereo) {
+      final frameCount = bytes.lengthInBytes ~/ 4;
+      for (int i = 0; i < frameCount; i++) {
+        final left = byteData.getInt16(i * 4, Endian.little) / 32768.0;
+        final right = byteData.getInt16(i * 4 + 2, Endian.little) / 32768.0;
+        final mono = ((left + right) * 0.5 * _audioGain).clamp(-1.0, 1.0);
+        _sampleRing.add(mono);
+      }
+    } else {
+      final sampleCount = bytes.lengthInBytes ~/ 2;
+      for (int i = 0; i < sampleCount; i++) {
+        final sample =
+            ((byteData.getInt16(i * 2, Endian.little) / 32768.0) * _audioGain)
+                .clamp(-1.0, 1.0);
+        _sampleRing.add(sample);
+      }
     }
 
     if (_sampleRing.length < _fftSize) return;
@@ -618,24 +862,45 @@ class _HomeScreenState extends State<HomeScreen>
     }
 
     final bnds = _bounds;
-    final normLevel = (rms * 5.5).clamp(0.0, 1.0);
+    final normLevel = (rms * 5.0).clamp(0.0, 1.0);
     final peakHz = peakBin * hzPerBin;
 
-    final bassNorm = (bassEnergy / 45.0).clamp(0.0, 1.0);
-    final trebleNorm = (trebleEnergy / 55.0).clamp(0.0, 1.0);
-    final pitchNorm = ((math.log(peakHz.clamp(40.0, 2500.0)) - math.log(40.0)) /
+    final rawBass = (bassEnergy / 42.0).clamp(0.0, 1.0);
+    final rawTreble = (trebleEnergy / 50.0).clamp(0.0, 1.0);
+    final rawPitch = ((math.log(peakHz.clamp(40.0, 2500.0)) - math.log(40.0)) /
             (math.log(2500.0) - math.log(40.0)))
         .clamp(0.0, 1.0);
+
+    // Asymmetric frequency-band smoothing: fast attack (transients pop),
+    // user-tunable release inertia (`_bandSmoothing`) so patterns glide smoothly.
+    final releaseAlpha = (1.0 - _bandSmoothing).clamp(0.05, 0.95);
+    final attackAlpha = (releaseAlpha * 1.8).clamp(0.15, 0.98);
+
+    _smoothBass = ui.lerpDouble(
+      _smoothBass,
+      rawBass,
+      rawBass > _smoothBass ? attackAlpha : releaseAlpha,
+    )!;
+    _smoothTreble = ui.lerpDouble(
+      _smoothTreble,
+      rawTreble,
+      rawTreble > _smoothTreble ? attackAlpha : releaseAlpha,
+    )!;
+    _smoothPitch = ui.lerpDouble(
+      _smoothPitch,
+      rawPitch,
+      releaseAlpha,
+    )!;
 
     double targetN = ui.lerpDouble(
       bnds.nMin,
       bnds.nMax,
-      (bassNorm * 0.65 + pitchNorm * 0.35).clamp(0.0, 1.0),
+      (_smoothBass * 0.65 + _smoothPitch * 0.35).clamp(0.0, 1.0),
     )!;
     double targetM = ui.lerpDouble(
       bnds.mMin,
       bnds.mMax,
-      (trebleNorm * 0.65 + pitchNorm * 0.35).clamp(0.0, 1.0),
+      (_smoothTreble * 0.65 + _smoothPitch * 0.35).clamp(0.0, 1.0),
     )!;
 
     if (_stepSliders) {
@@ -647,10 +912,10 @@ class _HomeScreenState extends State<HomeScreen>
 
     setState(() {
       _audioLevel = ui.lerpDouble(_audioLevel, normLevel, 0.35)!;
-      _dominantHz = normLevel > 0.03 ? peakHz : 0.0;
-      _n = _fromN = _toN = ui.lerpDouble(_n, targetN, 0.18)!;
-      _m = _fromM = _toM = ui.lerpDouble(_m, targetM, 0.18)!;
-      _morph = ui.lerpDouble(_morph, targetMorph, 0.22)!;
+      _dominantHz = normLevel > 0.025 ? peakHz : 0.0;
+      _n = _fromN = _toN = targetN;
+      _m = _fromM = _toM = targetM;
+      _morph = ui.lerpDouble(_morph, targetMorph, 0.25)!;
     });
   }
 
@@ -658,7 +923,11 @@ class _HomeScreenState extends State<HomeScreen>
     if (target == null || target == _selectedTarget) return;
     setState(() => _selectedTarget = target);
     if (_audioReactive) {
-      await _startAudio();
+      if (_useNativePipeWire && _linuxCaptureProc != null) {
+        await _routePipeWireTarget(target);
+      } else {
+        await _startAudio();
+      }
     }
   }
 
@@ -888,8 +1157,9 @@ class _HomeScreenState extends State<HomeScreen>
   @override
   void dispose() {
     _sweepDwellTimer?.cancel();
+    _relinkTimer?.cancel();
     _audioSub?.cancel();
-    _linuxCaptureProc?.kill(ProcessSignal.sigterm);
+    _linuxCaptureProc?.kill(ProcessSignal.sigkill);
     _recorder.dispose();
     _timeCtrl.dispose();
     _paramCtrl.dispose();
@@ -1297,6 +1567,34 @@ class _HomeScreenState extends State<HomeScreen>
                     valueColor: AlwaysStoppedAnimation<Color>(_curColorA),
                   ),
                 ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildSlider(
+                        label: 'GAIN',
+                        value: _audioGain,
+                        min: 0.2,
+                        max: 5.0,
+                        discrete: false,
+                        suffix: '${_audioGain.toStringAsFixed(1)}x',
+                        onChanged: (v) => setState(() => _audioGain = v),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: _buildSlider(
+                        label: 'SMOOTH',
+                        value: _bandSmoothing,
+                        min: 0.05,
+                        max: 0.95,
+                        discrete: false,
+                        suffix: '${(_bandSmoothing * 100).round()}%',
+                        onChanged: (v) => setState(() => _bandSmoothing = v),
+                      ),
+                    ),
+                  ],
+                ),
               ],
               const SizedBox(height: 12),
               // ---- Harmonic Mode Presets ----
@@ -1431,115 +1729,112 @@ class _HomeScreenState extends State<HomeScreen>
   ) {
     return GestureDetector(
       onTap: onTap,
-      child: AnimatedContainer(
-        duration: 250.ms,
-        curve: Curves.easeOut,
-        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
-        decoration: BoxDecoration(
-          gradient: active
-              ? LinearGradient(colors: [_curColorA, _curColorB])
-              : null,
-          color: active ? null : Colors.white.withValues(alpha: 0.05),
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: active
-                ? Colors.transparent
-                : Colors.white.withValues(alpha: 0.15),
-          ),
-          boxShadow: active
-              ? [
-                  BoxShadow(
-                    color: _curColorA.withValues(alpha: 0.3),
-                    blurRadius: 12,
-                    spreadRadius: 1,
-                  ),
-                ]
-              : null,
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              icon,
-              size: 15,
-              color: active ? Colors.black : Colors.white.withValues(alpha: 0.6),
-            ),
-            const SizedBox(width: 6),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 1.4,
-                color: active ? Colors.black : Colors.white70,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSlider({
-    required String label,
-    required double value,
-    required double min,
-    required double max,
-    required bool discrete,
-    required ValueChanged<double> onChanged,
-  }) {
-    return Row(
-      children: [
-        SizedBox(
-          width: 56,
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 1.5,
-              color: Colors.white.withValues(alpha: 0.7),
-            ),
-          ),
-        ),
-        Expanded(
-          child: Slider(
-            value: value.clamp(min, max),
-            min: min,
-            max: max,
-            divisions: discrete ? (max - min).toInt() : null,
-            activeColor: _curColorA,
-            inactiveColor: Colors.white.withValues(alpha: 0.12),
-            onChanged: onChanged,
-          ),
-        ),
-        SizedBox(
-          width: 42,
-          child: Text(
-            value.toStringAsFixed(discrete ? 0 : 2),
-            textAlign: TextAlign.right,
-            style: TextStyle(
-              fontSize: 12,
-              color: Colors.white.withValues(alpha: 0.6),
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-        ),
-      ],
-    );
-  }
+      child
+: AnimatedContainer(
+duration: 250.ms,
+curve: Curves.easeOut,
+padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+decoration: BoxDecoration(
+gradient: active
+? LinearGradient(colors: [_curColorA, _curColorB])
+: null,
+color: active ? null : Colors.white.withValues(alpha: 0.05),
+borderRadius: BorderRadius.circular(14),
+border: Border.all(
+color: active
+? Colors.transparent
+: Colors.white.withValues(alpha: 0.15),
+),
+boxShadow: active
+? [
+BoxShadow(
+color: _curColorA.withValues(alpha: 0.3),
+blurRadius: 12,
+spreadRadius: 1,
+),
+]
+: null,
+),
+child: Row(
+mainAxisSize: MainAxisSize.min,
+children: [
+Icon(
+icon,
+size: 15,
+color: active ? Colors.black : Colors.white.withValues(alpha: 0.6),
+),
+const SizedBox(width: 6),
+Text(
+label,
+style: TextStyle(
+fontSize: 10.5,
+fontWeight: FontWeight.w800,
+letterSpacing: 1.4,
+color: active ? Colors.black : Colors.white70,
+),
+),
+],
+),
+),
+);
 }
-
+Widget _buildSlider({
+required String label,
+required double value,
+required double min,
+required double max,
+required bool discrete,
+String? suffix,
+required ValueChanged onChanged,
+}) {
+return Row(
+children: [
+SizedBox(
+width: 62,
+child: Text(
+label,
+style: TextStyle(
+fontSize: 11,
+fontWeight: FontWeight.w700,
+letterSpacing: 1.3,
+color: Colors.white.withValues(alpha: 0.7),
+),
+),
+),
+Expanded(
+child: Slider(
+value: value.clamp(min, max),
+min: min,
+max: max,
+divisions: discrete ? (max - min).toInt() : null,
+activeColor: _curColorA,
+inactiveColor: Colors.white.withValues(alpha: 0.12),
+onChanged: onChanged,
+),
+),
+SizedBox(
+width: 42,
+child: Text(
+suffix ?? value.toStringAsFixed(discrete ? 0 : 2),
+textAlign: TextAlign.right,
+style: TextStyle(
+fontSize: 12,
+color: Colors.white.withValues(alpha: 0.6),
+fontFeatures: const [FontFeature.tabularFigures()],
+),
+),
+),
+],
+);
+}
+}
 class _ChladniPainter extends CustomPainter {
-  final ui.FragmentShader shader;
-
-  _ChladniPainter(this.shader);
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    canvas.drawRect(Offset.zero & size, Paint()..shader = shader);
-  }
-
-  @override
-  bool shouldRepaint(covariant _ChladniPainter oldDelegate) => true;
+final ui.FragmentShader shader;
+_ChladniPainter(this.shader);
+@override
+void paint(Canvas canvas, Size size) {
+canvas.drawRect(Offset.zero & size, Paint()..shader = shader);
+}
+@override
+bool shouldRepaint(covariant _ChladniPainter oldDelegate) => true;
 }
